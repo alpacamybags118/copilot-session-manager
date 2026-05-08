@@ -18,15 +18,18 @@ def scan_once(conn, sources: Iterable[Source]) -> tuple[int, int]:
     seen = updated = 0
     with db.transaction(conn):
         for src in sources:
-            if not src.is_available():
-                continue
-            for session in src.discover():
-                seen += 1
-                known_mtime = db.get_known_mtime(conn, str(session.source_path))
-                if known_mtime is not None and known_mtime >= session.source_mtime:
+            try:
+                if not src.is_available():
                     continue
-                _persist(conn, session)
-                updated += 1
+                for session in src.discover():
+                    seen += 1
+                    known_mtime = db.get_known_mtime(conn, str(session.source_path))
+                    if known_mtime is not None and known_mtime >= session.source_mtime:
+                        continue
+                    _persist(conn, session)
+                    updated += 1
+            except Exception:
+                log.exception("source scan failed: %s", getattr(src, "name", type(src).__name__))
     return seen, updated
 
 
