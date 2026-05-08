@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import shutil
+import subprocess
 import sys
 from datetime import datetime, timezone
 
@@ -189,12 +191,20 @@ def cmd_sources(args) -> int:
     return 0
 
 
-def cmd_open(args) -> int:
+def _get_session(session_id: str):
     conn = db.connect()
-    s = conn.execute(
-        "SELECT * FROM sessions WHERE id = ? OR native_id = ?",
-        (args.id, args.id),
-    ).fetchone()
+    try:
+        return conn.execute(
+            "SELECT * FROM sessions WHERE id = ? OR native_id = ?",
+            (session_id, session_id),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+
+def cmd_open(args) -> int:
+    s = _get_session(args.id)
     if not s:
         print(f"no session {args.id}", file=sys.stderr)
         return 1
@@ -208,10 +218,85 @@ def cmd_open(args) -> int:
     return action.execute()
 
 
+
+def cmd_send(args) -> int:
+    s = _get_session(args.id)
+    if not s:
+        print(f"no session {args.id}", file=sys.stderr)
+        return 1
+    if s["source"] != "copilot_cli":
+        print(f"send is not yet supported for source {s['source']}", file=sys.stderr)
+        return 2
+
+    cwd = os.path.expanduser(args.cwd or s["workspace"] or "")
+    if not cwd or not os.path.isdir(cwd):
+        print(
+            f"session {s['id']} has no usable cwd; pass --cwd <dir>",
+            file=sys.stderr,
+        )
+        return 1
+
+    cli = shutil.which("copilot")
+    if not cli:
+        print(
+            "copilot CLI not found on PATH; install it first, then retry `csm send`.",
+            file=sys.stderr,
+        )
+        return 1
+
+    cmd = [cli, "-p", args.message, f"--resume={s['native_id']}"]
+    if args.allow_all_tools:
+        cmd.append("--allow-all-tools")
+
+    if args.print:
+        print("$ " + " ".join(_quote(part) for part in cmd))
+        return 0
+
+    return subprocess.run(cmd, cwd=cwd, check=False).returncode
+
+
+
 def _quote(s: str) -> str:
     if not s or any(c in s for c in ' "\'$&|;<>()[]{}`\\'):
         return "'" + s.replace("'", "'\\''") + "'"
     return s
+
+
+def cmd_search(args) -> int:
+    from .search import search as fts_search
+    conn = db.connect()
+    try:
+        hits = fts_search(
+            conn, args.query,
+            limit=args.limit,
+            source=args.source,
+            workspace=args.workspace,
+        )
+    except RuntimeError as exc:
+        print(f"search unavailable: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"bad query: {exc}", file=sys.stderr)
+        return 2
+    if not hits:
+        print("(no matches)")
+        return 0
+    try:
+        term_w = os.get_terminal_size().columns
+    except OSError:
+        term_w = 100
+    src_w, role_w, title_w = 12, 9, 30
+    snip_w = max(20, term_w - src_w - role_w - title_w - 25)
+    print(f"{'LAST':<17} {'SRC':<{src_w}} {'ROLE':<{role_w}} "
+          f"{'TITLE':<{title_w}}  SNIPPET")
+    print("-" * (17 + src_w + role_w + title_w + snip_w + 6))
+    for h in hits:
+        title = (h.title or "").replace("\n", " ")[:title_w]
+        snippet = " ".join((h.snippet or "").split())[:snip_w]
+        print(f"{_fmt_ts(h.last_activity):<17} {h.source:<{src_w}} "
+              f"{h.role:<{role_w}} {title:<{title_w}}  {snippet}")
+        print(f"  {h.session_id}")
+    return 0
 
 
 def cmd_tui(args) -> int:
@@ -257,6 +342,24 @@ def main(argv=None) -> int:
     sp.add_argument("--browser", action="store_true",
                     help="force browser fallback (e.g. open the PR even for vscode_chat)")
     sp.set_defaults(func=cmd_open)
+
+    sp = sub.add_parser("send", help="send a follow-up message to a Copilot CLI session")
+    sp.add_argument("id")
+    sp.add_argument("message")
+    sp.add_argument("--allow-all-tools", action="store_true",
+                     help="pass through --allow-all-tools; Copilot CLI requires this for non-interactive -p mode")
+    sp.add_argument("--cwd",
+                     help="override the session cwd before running `copilot -p`")
+    sp.add_argument("--print", action="store_true",
+                     help="print the resolved command instead of executing it")
+    sp.set_defaults(func=cmd_send)
+
+    sp = sub.add_parser("search", help="full-text search across all session transcripts (FTS5)")
+    sp.add_argument("query", help="search query (literal phrase by default; use AND/OR/quotes for FTS5 syntax)")
+    sp.add_argument("--source", help="restrict to one source (vscode_chat, copilot_cli, gh_agent)")
+    sp.add_argument("--workspace", help="filter by workspace substring")
+    sp.add_argument("--limit", type=int, default=20)
+    sp.set_defaults(func=cmd_search)
 
     sp = sub.add_parser("tui", help="interactive TUI (auto-rescan every 5s)")
     sp.add_argument("--limit", type=int, default=10)
