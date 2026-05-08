@@ -62,12 +62,16 @@ def cmd_list(args) -> int:
     if not rows:
         print("(no sessions; run `csm scan` first)")
         return 0
-    print(f"{'LAST':<17} {'SRC':<12} {'MSGS':>4}  {'TITLE':<60} WORKSPACE")
+    print(f"{'LAST':<17} {'SRC':<12} {'MSGS':>4}  {'ID':<20} {'TITLE':<38} WORKSPACE")
     print("-" * 140)
     for r in rows:
-        title = (r["title"] or "").replace("\n", " ")[:60]
-        ws = (r["workspace"] or "")[-50:]
-        print(f"{_fmt_ts(r['last_activity']):<17} {r['source']:<12} {r['message_count']:>4}  {title:<60} {ws}")
+        sid = (r["id"] or "")[:20]
+        title = (r["title"] or "").replace("\n", " ")[:38]
+        ws = (r["workspace"] or "")[-44:]
+        print(
+            f"{_fmt_ts(r['last_activity']):<17} {r['source']:<12} {r['message_count']:>4}  "
+            f"{sid:<20} {title:<38} {ws}"
+        )
     return 0
 
 
@@ -115,25 +119,28 @@ def cmd_show(args) -> int:
         "ORDER BY (timestamp IS NULL), timestamp DESC, seq DESC",
         (s["id"],),
     ).fetchall()
-    if msgs:
-        # Table header + rows: TIMESTAMP | ACTOR | MESSAGE (newest first).
-        ts_w, actor_w = 16, 10
-        try:
-            term_w = os.get_terminal_size().columns
-        except OSError:
-            term_w = 100
-        msg_w = max(20, term_w - ts_w - actor_w - 6)
-        print(f"{'TIMESTAMP':<{ts_w}}  {'ACTOR':<{actor_w}}  MESSAGE")
-        print("-" * (ts_w + actor_w + msg_w + 4))
-        for m in msgs:
-            ts = _fmt_ts(m["timestamp"])
-            actor = (m["role"] or "?")[:actor_w]
-            text = (m["text"] or "").strip()
-            lines = _wrap_text(text, msg_w) or [""]
-            print(f"{ts:<{ts_w}}  {actor:<{actor_w}}  {lines[0]}")
-            for cont in lines[1:]:
-                print(f"{'':<{ts_w}}  {'':<{actor_w}}  {cont}")
-            print()
+    if not msgs:
+        print("(no messages)")
+        return 0
+
+    # Table header + rows: TIMESTAMP | ACTOR | MESSAGE (newest first).
+    ts_w, actor_w = 16, 10
+    try:
+        term_w = os.get_terminal_size().columns
+    except OSError:
+        term_w = 100
+    msg_w = max(20, term_w - ts_w - actor_w - 6)
+    print(f"{'TIMESTAMP':<{ts_w}}  {'ACTOR':<{actor_w}}  MESSAGE")
+    print("-" * (ts_w + actor_w + msg_w + 4))
+    for m in msgs:
+        ts = _fmt_ts(m["timestamp"])
+        actor = (m["role"] or "?")[:actor_w]
+        text = (m["text"] or "").strip()
+        lines = _wrap_text(text, msg_w) or [""]
+        print(f"{ts:<{ts_w}}  {actor:<{actor_w}}  {lines[0]}")
+        for cont in lines[1:]:
+            print(f"{'':<{ts_w}}  {'':<{actor_w}}  {cont}")
+        print()
     return 0
 
 
