@@ -6,16 +6,26 @@ Keys (list view):
     ↑/↓ or j/k   move selection (clears row highlight)
     Enter / o    open the selected session (csm open)
     s            show transcript inline (scrollable pane)
+    f            full-text search across all transcripts (FTS5)
+    m            send a follow-up message (copilot_cli sessions only)
     r            force rescan
     a            toggle empty-session visibility
     n            toggle macOS notifications (in-TUI beep/flash always on)
     /            filter by title/workspace (Enter to apply, Esc to cancel)
+                 (special: type "/help" + Enter to open the help pane)
+    ? or h       show this help
     q            quit
 
 Keys (transcript pane):
     ↑/↓/j/k      scroll one line
     PgUp/PgDn    scroll one page
     g/G          jump to top/bottom
+    q or Esc     close
+
+Keys (search results pane):
+    ↑/↓/j/k      move selection
+    Enter / o    open the selected session
+    s            show transcript for the selected hit
     q or Esc     close
 """
 from __future__ import annotations
@@ -31,6 +41,7 @@ from typing import Optional
 
 from . import db
 from .opener import resolve as resolve_open
+from .search import search as fts_search
 from .sources import ALL_SOURCES
 from .sources.gh_agent import fetch_transcript
 from .watcher import scan_once
@@ -262,7 +273,7 @@ def _draw_list(stdscr, scanner: Scanner, rows: list[dict], state: dict) -> None:
 
     header = "Copilot Session Manager" + badge
     right = (f"{scan_label}  |  {counts}  |  view: {mode}  |  notify: {notif}  |  "
-             f"[↑↓] [enter] open [s] show [/] filter [a]ll [n]otify [r]escan [q]uit")
+             f"[↑↓] [enter] open [s] show [f] search [m] send [/] filter [?] help [q]uit")
     _addnstr(stdscr, 0, 0, header, w - 1, curses.A_BOLD)
     _addnstr(stdscr, 0, max(0, w - len(right) - 1), right, w - 1)
 
@@ -462,6 +473,111 @@ def _show_pane(stdscr, session: dict) -> None:
             offset = max(0, len(rows) - body_h)
 
 
+_HELP_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
+    ("List view", [
+        ("↑ ↓ / j k", "move selection (clears row highlight)"),
+        ("Enter / o", "open selected session (Copilot CLI resume, VS Code, or browser)"),
+        ("s", "show transcript inline (scrollable pane)"),
+        ("f", "full-text search across all transcripts (FTS5)"),
+        ("m", "send a follow-up message (copilot_cli sessions only)"),
+        ("/", "filter by title/workspace (Enter applies, Esc cancels)"),
+        ("/help", "shortcut to open this help pane"),
+        ("? or h", "show this help"),
+        ("a", "toggle empty-session visibility"),
+        ("n", "toggle macOS notifications (in-TUI beep/flash always on)"),
+        ("r", "force rescan now"),
+        ("q", "quit"),
+    ]),
+    ("Transcript pane (s)", [
+        ("↑ ↓ / j k", "scroll one line"),
+        ("PgUp / PgDn", "scroll one page"),
+        ("g / G", "jump to top / bottom"),
+        ("q or Esc", "close pane"),
+    ]),
+    ("Search results pane (f)", [
+        ("↑ ↓ / j k", "move selection"),
+        ("PgUp / PgDn", "scroll one page"),
+        ("g / G", "jump to top / bottom"),
+        ("Enter / o", "open the selected hit's session"),
+        ("s", "show transcript for the selected hit"),
+        ("? or h", "show this help"),
+        ("q or Esc", "close pane"),
+    ]),
+    ("Send prompt (m)", [
+        ("type message", "non-interactive prompt sent via `copilot -p --resume=<id>`"),
+        ("Enter", "send (curses suspends so output streams live)"),
+        ("Esc", "cancel"),
+        ("Enter (after run)", "return to the TUI"),
+    ]),
+    ("Equivalent CLI commands", [
+        ("csm scan / watch", "one-shot or polling scan"),
+        ("csm list / show", "list sessions, show one transcript"),
+        ("csm search <q>", "FTS5 search"),
+        ("csm send <id> <msg>", "send a follow-up to a Copilot CLI session"),
+        ("csm open <id>", "resume / open the session in its origin"),
+        ("csm sources", "per-source rollup"),
+    ]),
+]
+
+
+def _help_pane(stdscr) -> None:
+    """Modal help viewer. Scrollable list of keys + commands."""
+    # Flatten sections into render rows: ("section", text) | ("kv", key, val) | ("blank",)
+    rows: list[tuple] = []
+    for title, items in _HELP_SECTIONS:
+        rows.append(("section", title))
+        for k, v in items:
+            rows.append(("kv", k, v))
+        rows.append(("blank",))
+    if rows and rows[-1] == ("blank",):
+        rows.pop()
+
+    offset = 0
+    while True:
+        h, w = stdscr.getmaxyx()
+        body_h = max(1, h - 3)
+        key_w = 18
+        val_w = max(20, w - key_w - 4)
+
+        stdscr.erase()
+        _addnstr(stdscr, 0, 0, "csm — keybindings & commands", w - 1, curses.A_BOLD)
+        _addnstr(stdscr, 0, max(0, w - 50),
+                 "[↑↓ pgup pgdn g G scroll]  [q/esc] close", w - 1)
+        _addnstr(stdscr, 1, 0, "─" * (w - 1), w - 1, curses.A_DIM)
+
+        for i, row in enumerate(rows[offset: offset + body_h]):
+            y = 2 + i
+            if row[0] == "section":
+                _addnstr(stdscr, y, 0, row[1], w - 1, curses.A_BOLD | curses.A_UNDERLINE)
+            elif row[0] == "kv":
+                _, k, v = row
+                _addnstr(stdscr, y, 0, f"  {k:<{key_w}}  {_clip(v, val_w)}", w - 1)
+            # blank: nothing to draw
+
+        footer = (f"line {offset + 1}-{min(offset + body_h, len(rows))} / {len(rows)}"
+                  if rows else "")
+        _addnstr(stdscr, h - 1, 0, footer, w - 1, curses.A_DIM)
+        stdscr.refresh()
+
+        ch = stdscr.getch()
+        if ch == -1:
+            continue
+        if ch in (ord("q"), 27, ord("?"), ord("h")):
+            return
+        if ch in (curses.KEY_DOWN, ord("j")):
+            offset = min(max(0, len(rows) - body_h), offset + 1)
+        elif ch in (curses.KEY_UP, ord("k")):
+            offset = max(0, offset - 1)
+        elif ch == curses.KEY_NPAGE:
+            offset = min(max(0, len(rows) - body_h), offset + body_h)
+        elif ch == curses.KEY_PPAGE:
+            offset = max(0, offset - body_h)
+        elif ch == ord("g"):
+            offset = 0
+        elif ch == ord("G"):
+            offset = max(0, len(rows) - body_h)
+
+
 def _open_session(state: dict, session: dict) -> None:
     conn = db.connect()
     s = conn.execute("SELECT * FROM sessions WHERE id = ?", (session["id"],)).fetchone()
@@ -477,6 +593,216 @@ def _open_session(state: dict, session: dict) -> None:
         f"opened ({action.kind}): {action.target}" if rc == 0
         else f"open failed ({action.kind}): {action.note}"
     )
+
+
+# ──── modal: full-text search ────────────────────────────────────────────────
+
+
+def _prompt_inline(stdscr, prompt: str, initial: str = "") -> Optional[str]:
+    """Read a single line of input on the bottom row. Returns None on Esc."""
+    h, w = stdscr.getmaxyx()
+    buf = initial
+    while True:
+        # Clear the prompt row and redraw.
+        try:
+            stdscr.move(h - 1, 0)
+            stdscr.clrtoeol()
+        except curses.error:
+            pass
+        _addnstr(stdscr, h - 1, 0, f"{prompt}{buf}", w - 1, curses.A_REVERSE)
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        stdscr.refresh()
+        ch = stdscr.getch()
+        if ch == -1:
+            continue
+        if ch in (10, 13, curses.KEY_ENTER):
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            return buf
+        if ch == 27:  # ESC
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            return None
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            buf = buf[:-1]
+        elif 32 <= ch < 127:
+            buf += chr(ch)
+
+
+def _search_pane(stdscr, query: str) -> Optional[dict]:
+    """Run an FTS search and show results in a modal pane.
+
+    Returns the selected session dict to act on after the pane closes
+    (when the user pressed Enter/o), or None if dismissed.
+    """
+    conn = db.connect()
+    try:
+        hits = fts_search(conn, query, limit=200)
+    except (RuntimeError, ValueError) as exc:
+        # Render a single-line error and wait for any key.
+        h, w = stdscr.getmaxyx()
+        stdscr.erase()
+        _addnstr(stdscr, 0, 0, f"search error: {exc}", w - 1, curses.A_BOLD)
+        _addnstr(stdscr, h - 1, 0, "[any key] close", w - 1, curses.A_DIM)
+        stdscr.refresh()
+        while stdscr.getch() == -1:
+            pass
+        return None
+
+    sel = 0
+    offset = 0
+    action: Optional[dict] = None
+    while True:
+        h, w = stdscr.getmaxyx()
+        body_h = max(1, h - 3)
+        # Keep selection within the visible window.
+        if sel < offset:
+            offset = sel
+        elif sel >= offset + body_h:
+            offset = sel - body_h + 1
+
+        stdscr.erase()
+        title = f"search: {query}   ({len(hits)} hit{'s' if len(hits) != 1 else ''})"
+        _addnstr(stdscr, 0, 0, title, w - 1, curses.A_BOLD)
+        _addnstr(stdscr, 0, max(0, w - 60),
+                 "[↑↓] [enter] open [s] show [?] help [q/esc] close", w - 1)
+
+        ts_w, src_w, role_w = 17, 12, 9
+        snip_w = max(20, w - ts_w - src_w - role_w - 6)
+        header = (f"{'LAST':<{ts_w}} {'SRC':<{src_w}} {'ROLE':<{role_w}}  SNIPPET")
+        _addnstr(stdscr, 1, 0, header, w - 1, curses.A_UNDERLINE)
+
+        if not hits:
+            _addnstr(stdscr, 3, 0, "(no matches)", w - 1, curses.A_DIM)
+        else:
+            for i in range(offset, min(len(hits), offset + body_h)):
+                h_row = hits[i]
+                snippet = " ".join((h_row.snippet or "").split())
+                line = (f"{_fmt_ts(h_row.last_activity):<{ts_w}} "
+                        f"{h_row.source:<{src_w}} {h_row.role:<{role_w}}  "
+                        f"{_clip(snippet, snip_w)}")
+                attr = curses.A_REVERSE if i == sel else 0
+                _addnstr(stdscr, 2 + (i - offset), 0, line, w - 1, attr)
+
+        footer = (f"hit {sel + 1}/{len(hits)}" if hits else "")
+        _addnstr(stdscr, h - 1, 0, footer, w - 1, curses.A_DIM)
+        stdscr.refresh()
+
+        ch = stdscr.getch()
+        if ch == -1:
+            continue
+        if ch in (ord("q"), 27):
+            return None
+        if not hits:
+            continue
+        if ch in (curses.KEY_DOWN, ord("j")):
+            sel = min(len(hits) - 1, sel + 1)
+        elif ch in (curses.KEY_UP, ord("k")):
+            sel = max(0, sel - 1)
+        elif ch == curses.KEY_NPAGE:
+            sel = min(len(hits) - 1, sel + body_h)
+        elif ch == curses.KEY_PPAGE:
+            sel = max(0, sel - body_h)
+        elif ch == ord("g"):
+            sel = 0
+        elif ch == ord("G"):
+            sel = len(hits) - 1
+        elif ch in (10, 13, curses.KEY_ENTER, ord("o")):
+            action = _hit_to_session(hits[sel])
+            if action:
+                return action
+        elif ch == ord("s"):
+            sess = _hit_to_session(hits[sel])
+            if sess:
+                _show_pane(stdscr, sess)
+        elif ch in (ord("?"), ord("h")):
+            _help_pane(stdscr)
+
+
+def _hit_to_session(hit) -> Optional[dict]:
+    conn = db.connect()
+    row = conn.execute(
+        "SELECT id, source, native_id, workspace, title, message_count, last_activity "
+        "FROM sessions WHERE id = ?",
+        (hit.session_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+# ──── modal: send message (copilot_cli only) ────────────────────────────────
+
+
+def _send_message(stdscr, state: dict, session: dict) -> None:
+    if session.get("source") != "copilot_cli":
+        state["flash"] = f"send: not supported for source '{session.get('source')}'"
+        state["flash_until"] = time.time() + 3
+        return
+    cli = shutil.which("copilot")
+    if not cli:
+        state["flash"] = "send: `copilot` CLI not found on PATH"
+        state["flash_until"] = time.time() + 3
+        return
+
+    msg = _prompt_inline(stdscr, "send> ")
+    if msg is None or not msg.strip():
+        state["flash"] = "send cancelled"
+        state["flash_until"] = time.time() + 2
+        return
+
+    conn = db.connect()
+    row = conn.execute(
+        "SELECT native_id, workspace FROM sessions WHERE id = ?",
+        (session["id"],),
+    ).fetchone()
+    if not row:
+        state["flash"] = "send: session vanished"
+        state["flash_until"] = time.time() + 3
+        return
+
+    cwd = row["workspace"]
+    cmd = [cli, "-p", msg, f"--resume={row['native_id']}", "--allow-all-tools"]
+
+    # Suspend curses so the child process owns the TTY.
+    curses.endwin()
+    try:
+        print()
+        print(f"$ {' '.join(_shell_quote(c) for c in cmd)}")
+        print(f"(cwd: {cwd or '~'})")
+        print("─" * 60)
+        try:
+            rc = subprocess.run(cmd, cwd=cwd or None).returncode
+        except FileNotFoundError as exc:
+            rc = 127
+            print(f"send failed: {exc}")
+        print("─" * 60)
+        print(f"[done] exit={rc}  press Enter to return to TUI…")
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
+    finally:
+        # Re-enter curses; clear the screen and force a redraw.
+        stdscr.clear()
+        stdscr.refresh()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+    state["flash"] = f"send: {'ok' if rc == 0 else f'exit {rc}'}"
+    state["flash_until"] = time.time() + 3
+
+
+def _shell_quote(s: str) -> str:
+    if not s or any(c in s for c in ' "\'$&|;<>()[]{}`\\'):
+        return "'" + s.replace("'", "'\\''") + "'"
+    return s
 
 
 def run(limit: int = DEFAULT_LIMIT, interval: float = DEFAULT_SCAN_INTERVAL) -> None:
@@ -585,8 +911,16 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
         # Filter input mode: capture chars, Enter applies, Esc cancels.
         if state["filter_mode"]:
             if ch in (10, 13, curses.KEY_ENTER):
-                state["filter"] = state["filter_buf"]
-                state["filter_mode"] = False
+                # Special-case the "/help" shortcut so users who reflexively
+                # type slash-commands get the help pane instead of a useless
+                # filter that hides every row.
+                if state["filter_buf"].strip().lower() in ("help", "?"):
+                    state["filter_mode"] = False
+                    state["filter_buf"] = ""
+                    _help_pane(stdscr)
+                else:
+                    state["filter"] = state["filter_buf"]
+                    state["filter_mode"] = False
             elif ch == 27:  # ESC
                 state["filter_mode"] = False
                 state["filter_buf"] = ""
@@ -615,6 +949,17 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
             if rows:
                 state["highlight"].pop(rows[state["selected"]]["id"], None)
                 _show_pane(stdscr, rows[state["selected"]])
+        elif ch == ord("f"):
+            query = _prompt_inline(stdscr, "search> ")
+            if query and query.strip():
+                picked = _search_pane(stdscr, query.strip())
+                if picked:
+                    _open_session(state, picked)
+                    state["flash_until"] = time.time() + 3
+        elif ch == ord("m"):
+            if rows:
+                state["highlight"].pop(rows[state["selected"]]["id"], None)
+                _send_message(stdscr, state, rows[state["selected"]])
         elif ch == ord("/"):
             state["filter_mode"] = True
             state["filter_buf"] = state["filter"]
@@ -626,5 +971,7 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
             state["notify"] = not state["notify"]
             state["flash"] = f"OS notifications {'on' if state['notify'] else 'off'}"
             state["flash_until"] = time.time() + 2
+        elif ch in (ord("?"), ord("h")):
+            _help_pane(stdscr)
         elif ch == ord("q"):
             return
