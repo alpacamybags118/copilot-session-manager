@@ -1,0 +1,630 @@
+"""Minimal curses-based TUI: top N most-recent sessions, auto-rescan every 5s.
+
+Stdlib-only (curses) to keep the project zero-dep.
+
+Keys (list view):
+    ↑/↓ or j/k   move selection (clears row highlight)
+    Enter / o    open the selected session (csm open)
+    s            show transcript inline (scrollable pane)
+    r            force rescan
+    a            toggle empty-session visibility
+    n            toggle macOS notifications (in-TUI beep/flash always on)
+    /            filter by title/workspace (Enter to apply, Esc to cancel)
+    q            quit
+
+Keys (transcript pane):
+    ↑/↓/j/k      scroll one line
+    PgUp/PgDn    scroll one page
+    g/G          jump to top/bottom
+    q or Esc     close
+"""
+from __future__ import annotations
+
+import curses
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Optional
+
+from . import db
+from .opener import resolve as resolve_open
+from .sources import ALL_SOURCES
+from .sources.gh_agent import fetch_transcript
+from .watcher import scan_once
+
+
+REFRESH_HZ = 10
+DEFAULT_LIMIT = 10
+DEFAULT_SCAN_INTERVAL = 5.0
+HIGHLIGHT_TTL = 60.0  # seconds a "new" marker persists before fading
+
+_OSASCRIPT = shutil.which("osascript") if sys.platform == "darwin" else None
+
+
+def _os_notify(title: str, body: str) -> None:
+    """Best-effort native notification; silently no-ops on non-macOS."""
+    if not _OSASCRIPT:
+        return
+    # Escape double-quotes for AppleScript string literals.
+    t = (title or "").replace('"', '\\"')
+    b = (body or "").replace('"', '\\"')
+    script = f'display notification "{b}" with title "{t}"'
+    try:
+        subprocess.Popen(
+            [_OSASCRIPT, "-e", script],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def _fmt_ts(ts: Optional[int]) -> str:
+    if not ts:
+        return "-"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+class Scanner(threading.Thread):
+    """Background worker: runs scan_once on an interval and exposes status."""
+
+    def __init__(self, interval: float):
+        super().__init__(daemon=True)
+        self.interval = interval
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        # The connection is shared between the periodic loop and any one-shot
+        # threads spawned by trigger(); allow cross-thread use and serialize
+        # all access through _scan_lock.
+        self._conn = db.connect(check_same_thread=False)
+        self._scan_lock = threading.Lock()
+        self._sources = [cls() for cls in ALL_SOURCES]
+        self.last_run_at: Optional[float] = None
+        self.last_result: tuple[int, int] = (0, 0)
+        self.last_error: Optional[str] = None
+        self.scanning: bool = False
+        # Snapshot of (id -> (last_activity, message_count)) from the prior tick,
+        # used to detect new sessions and bumped activity. None until first tick
+        # completes — first tick never reports anything as "new".
+        self._prev_snapshot: Optional[dict[str, tuple[Optional[int], int]]] = None
+        # Pending changes for the UI to consume; cleared on consume_changes().
+        # Dict so repeated detections coalesce: {id: kind} where kind in
+        # {"new", "bumped"}; "new" wins over "bumped".
+        self._pending_changes: dict[str, str] = {}
+
+    def run(self) -> None:
+        self._tick()
+        while not self._stop.wait(self.interval):
+            self._tick()
+
+    def _tick(self) -> None:
+        with self._scan_lock:
+            with self._lock:
+                self.scanning = True
+            try:
+                seen, updated = scan_once(self._conn, self._sources)
+                # Snapshot post-scan state for diffing. We only consider rows
+                # that the inbox would actually show (non-archived); empty
+                # filter is applied UI-side so it isn't relevant here.
+                rows = self._conn.execute(
+                    "SELECT id, last_activity, message_count "
+                    "FROM sessions WHERE archived = 0"
+                ).fetchall()
+                snap = {r["id"]: (r["last_activity"], r["message_count"]) for r in rows}
+                if self._prev_snapshot is not None:
+                    changes: dict[str, str] = {}
+                    for sid, (la, mc) in snap.items():
+                        prev = self._prev_snapshot.get(sid)
+                        if prev is None:
+                            changes[sid] = "new"
+                        else:
+                            p_la, p_mc = prev
+                            if (la or 0) > (p_la or 0) or mc > p_mc:
+                                changes[sid] = "bumped"
+                    if changes:
+                        with self._lock:
+                            for sid, kind in changes.items():
+                                # "new" beats a previously-pending "bumped".
+                                if kind == "new" or sid not in self._pending_changes:
+                                    self._pending_changes[sid] = kind
+                self._prev_snapshot = snap
+                with self._lock:
+                    self.last_result = (seen, updated)
+                    self.last_error = None
+            except Exception as exc:
+                with self._lock:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+            finally:
+                with self._lock:
+                    self.scanning = False
+                    self.last_run_at = time.time()
+
+    def consume_changes(self) -> dict[str, str]:
+        """Return and clear pending {session_id: 'new'|'bumped'} changes."""
+        with self._lock:
+            out = self._pending_changes
+            self._pending_changes = {}
+            return out
+
+    def trigger(self) -> None:
+        threading.Thread(target=self._tick, daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "scanning": self.scanning,
+                "last_run_at": self.last_run_at,
+                "last_result": self.last_result,
+                "last_error": self.last_error,
+            }
+
+
+def _fetch_recent(limit: int, include_empty: bool, query: str) -> list[dict]:
+    conn = db.connect()
+    sql = ("SELECT id, source, native_id, workspace, title, message_count, last_activity "
+           "FROM sessions WHERE archived = 0")
+    params: list = []
+    if not include_empty:
+        # gh_agent rows are intentionally message_count=0; don't hide them.
+        sql += " AND (message_count > 0 OR source = 'gh_agent')"
+    if query:
+        sql += " AND (title LIKE ? OR workspace LIKE ?)"
+        like = f"%{query}%"
+        params.extend([like, like])
+    sql += " ORDER BY (last_activity IS NULL), last_activity DESC LIMIT ?"
+    params.append(limit)
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def _fetch_messages(session_id: str) -> list[dict]:
+    conn = db.connect()
+    return [dict(r) for r in conn.execute(
+        "SELECT role, text, timestamp FROM messages WHERE session_id = ? ORDER BY seq",
+        (session_id,),
+    ).fetchall()]
+
+
+def _maybe_lazy_fetch_transcript(session: dict) -> None:
+    """If a gh_agent session has no messages yet, fetch + persist them."""
+    if session.get("source") != "gh_agent" or session.get("message_count", 0) > 0:
+        return
+    log = fetch_transcript(session["native_id"])
+    if not log:
+        return
+    conn = db.connect()
+    with db.transaction(conn):
+        db.replace_messages(conn, session["id"], [
+            {"role": "assistant", "text": log,
+             "timestamp": session.get("last_activity")},
+        ])
+        conn.execute(
+            "UPDATE sessions SET message_count = 1 WHERE id = ?",
+            (session["id"],),
+        )
+
+
+# ──── drawing ────────────────────────────────────────────────────────────────
+
+
+def _addnstr(stdscr, y: int, x: int, s: str, n: int, attr: int = 0) -> None:
+    try:
+        stdscr.addnstr(y, x, s, n, attr)
+    except curses.error:
+        pass
+
+
+def _clip(s: str, w: int) -> str:
+    return s if len(s) <= w else s[: max(0, w - 1)] + "…"
+
+
+def _clip_left(s: str, w: int) -> str:
+    return s if len(s) <= w else "…" + s[-(w - 1):]
+
+
+def _fmt_clock(ts: Optional[float]) -> str:
+    if not ts:
+        return "-"
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+
+
+def _next_in(last_run_at: Optional[float], interval: float) -> int:
+    if not last_run_at:
+        return 0
+    return max(0, int(last_run_at + interval - time.time()))
+
+
+def _draw_list(stdscr, scanner: Scanner, rows: list[dict], state: dict) -> None:
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+    if h < 5 or w < 40:
+        _addnstr(stdscr, 0, 0, "terminal too small", w - 1)
+        stdscr.refresh()
+        return
+
+    status = scanner.status()
+    last = _fmt_clock(status["last_run_at"])
+    next_in = _next_in(status["last_run_at"], scanner.interval)
+    seen, updated = status["last_result"]
+    scan_label = "scanning…" if status["scanning"] else f"last: {last}  next: {next_in}s"
+    counts = f"{seen} sessions / {updated} updated"
+    mode = "all" if state["include_empty"] else "non-empty"
+    notif = "on" if state.get("notify") else "off"
+
+    # Active (unfaded) highlights, for the header badge.
+    now = time.time()
+    active = sum(1 for exp in state["highlight"].values() if exp > now)
+    badge = f"  ●{active} new" if active else ""
+
+    header = "Copilot Session Manager" + badge
+    right = (f"{scan_label}  |  {counts}  |  view: {mode}  |  notify: {notif}  |  "
+             f"[↑↓] [enter] open [s] show [/] filter [a]ll [n]otify [r]escan [q]uit")
+    _addnstr(stdscr, 0, 0, header, w - 1, curses.A_BOLD)
+    _addnstr(stdscr, 0, max(0, w - len(right) - 1), right, w - 1)
+
+    if status["last_error"]:
+        _addnstr(stdscr, 1, 0, f"scan error: {status['last_error']}", w - 1, curses.A_REVERSE)
+
+    if state.get("filter_mode"):
+        _addnstr(stdscr, 1, 0, f"/ {state['filter_buf']}", w - 1, curses.A_REVERSE)
+    elif state.get("filter"):
+        _addnstr(stdscr, 1, 0, f"filter: {state['filter']} (press / again to edit)", w - 1, curses.A_DIM)
+
+    if state.get("flash"):
+        _addnstr(stdscr, 2, 0, state["flash"], w - 1, curses.A_BOLD)
+
+    col_mark_w = 1
+    col_last_w = 17
+    col_src_w = 12
+    col_msgs_w = 5
+    fixed = col_mark_w + 1 + col_last_w + 1 + col_src_w + 1 + col_msgs_w + 2
+    remaining = max(20, w - 1 - fixed)
+    title_w = max(20, remaining * 2 // 3)
+    ws_w = max(10, remaining - title_w - 2)
+
+    header_row = (
+        f"{' ':<{col_mark_w}} "
+        f"{'LAST':<{col_last_w}} {'SRC':<{col_src_w}} {'MSGS':>{col_msgs_w}}  "
+        f"{'TITLE':<{title_w}}  {'WORKSPACE':<{ws_w}}"
+    )
+    _addnstr(stdscr, 3, 0, header_row, w - 1, curses.A_UNDERLINE)
+
+    if not rows:
+        _addnstr(stdscr, 5, 0, "(no sessions yet — waiting for first scan)", w - 1, curses.A_DIM)
+    else:
+        sel = state["selected"]
+        highlight = state["highlight"]
+        blue = state.get("color_blue", curses.A_BOLD)
+        for i, r in enumerate(rows):
+            y = 4 + i
+            if y >= h - 1:
+                break
+            title = (r["title"] or "").replace("\n", " ").strip()
+            ws = (r["workspace"] or "").replace("\n", " ")
+            is_new = highlight.get(r["id"], 0.0) > now
+            row_attr = curses.A_REVERSE if i == sel else 0
+            # Marker drawn separately so it can be blue without tinting the rest.
+            mark = "●" if is_new else " "
+            _addnstr(stdscr, y, 0, mark, col_mark_w, (blue | row_attr) if is_new else row_attr)
+            rest = (
+                f" {_fmt_ts(r['last_activity']):<{col_last_w}} "
+                f"{r['source']:<{col_src_w}} "
+                f"{r['message_count']:>{col_msgs_w}}  "
+                f"{_clip(title, title_w):<{title_w}}  "
+                f"{_clip_left(ws, ws_w):<{ws_w}}"
+            )
+            attr = row_attr | (curses.A_BOLD if is_new else 0)
+            _addnstr(stdscr, y, col_mark_w, rest, w - 1 - col_mark_w, attr)
+
+    stdscr.refresh()
+
+
+def _wrap(text: str, width: int) -> list[str]:
+    """Word-wrap each input line to `width`, preserving blank lines."""
+    if width <= 0:
+        return [text]
+    out: list[str] = []
+    for raw in (text or "").splitlines() or [""]:
+        if not raw:
+            out.append("")
+            continue
+        # Greedy wrap: walk characters, break on the last space within width.
+        i = 0
+        while i < len(raw):
+            chunk = raw[i: i + width]
+            if i + width >= len(raw):
+                out.append(chunk)
+                break
+            # Break at last whitespace if reasonable; otherwise hard-break.
+            br = chunk.rfind(" ")
+            if br <= width // 2:
+                br = width
+            out.append(raw[i: i + br].rstrip())
+            i += br
+            # Skip a single space we broke on, to avoid leading blanks.
+            if i < len(raw) and raw[i] == " ":
+                i += 1
+    return out or [""]
+
+
+def _build_transcript_rows(
+    messages: list[dict], ts_w: int, actor_w: int, msg_w: int,
+) -> list[tuple[str, str, str]]:
+    """Build display rows: (timestamp, actor, message-line). One message
+    expands into N rows when wrapped; only the first row carries ts/actor."""
+    out: list[tuple[str, str, str]] = []
+    # Newest first.
+    ordered = sorted(
+        messages,
+        key=lambda m: (m.get("timestamp") or 0),
+        reverse=True,
+    )
+    for m in ordered:
+        ts = _fmt_ts(m.get("timestamp"))
+        actor = (m.get("role") or "").strip() or "?"
+        wrapped = _wrap((m.get("text") or "").strip(), msg_w) or [""]
+        out.append((ts[:ts_w], actor[:actor_w], wrapped[0]))
+        for cont in wrapped[1:]:
+            out.append(("", "", cont))
+        # Visual gap between messages.
+        out.append(("", "", ""))
+    if out and out[-1] == ("", "", ""):
+        out.pop()
+    return out
+
+
+def _draw_pane(
+    stdscr, title: str, rows: list[tuple[str, str, str]],
+    offset: int, ts_w: int, actor_w: int,
+) -> None:
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+    _addnstr(stdscr, 0, 0, title, w - 1, curses.A_BOLD)
+    _addnstr(stdscr, 0, max(0, w - 60), "[↑↓ pgup pgdn g G scroll]  [q/esc] close", w - 1)
+
+    # Column header.
+    header = (f"{'TIMESTAMP':<{ts_w}}  {'ACTOR':<{actor_w}}  MESSAGE")
+    _addnstr(stdscr, 1, 0, header, w - 1, curses.A_UNDERLINE)
+
+    body_h = h - 3
+    visible = rows[offset: offset + body_h]
+    for i, (ts, actor, msg) in enumerate(visible):
+        # New-message rows (with a timestamp) get a subtle visual separation.
+        attr = curses.A_BOLD if ts else 0
+        line = f"{ts:<{ts_w}}  {actor:<{actor_w}}  {msg}"
+        _addnstr(stdscr, 2 + i, 0, line, w - 1, attr)
+
+    footer = (f"line {offset + 1}-{min(offset + body_h, len(rows))} / {len(rows)} "
+              f"  (sorted newest → oldest)")
+    _addnstr(stdscr, h - 1, 0, footer, w - 1, curses.A_DIM)
+    stdscr.refresh()
+
+
+# ──── modes ──────────────────────────────────────────────────────────────────
+
+
+def _show_pane(stdscr, session: dict) -> None:
+    """Modal transcript viewer; blocks until user closes."""
+    h, w = stdscr.getmaxyx()
+    ts_w = 16
+    actor_w = 10
+    msg_w = max(20, w - ts_w - actor_w - 5)
+
+    if session.get("source") == "gh_agent" and session.get("message_count", 0) == 0:
+        _draw_pane(
+            stdscr, f"transcript: {session['title'] or session['id']}",
+            [("", "", "fetching transcript from gh agent-task view…")],
+            0, ts_w, actor_w,
+        )
+        _maybe_lazy_fetch_transcript(session)
+
+    msgs = _fetch_messages(session["id"])
+    if not msgs:
+        rows = [("", "", "(no messages — transcript unavailable)")]
+    else:
+        rows = _build_transcript_rows(msgs, ts_w, actor_w, msg_w)
+
+    title = f"transcript: {session.get('title') or session['id']}"
+    offset = 0
+    body_h = max(1, h - 3)
+
+    while True:
+        # Re-derive widths in case of terminal resize between draws.
+        h2, w2 = stdscr.getmaxyx()
+        if w2 != w:
+            w = w2
+            msg_w = max(20, w - ts_w - actor_w - 5)
+            if msgs:
+                rows = _build_transcript_rows(msgs, ts_w, actor_w, msg_w)
+        body_h = max(1, h2 - 3)
+
+        _draw_pane(stdscr, title, rows, offset, ts_w, actor_w)
+        ch = stdscr.getch()
+        if ch == -1:
+            continue
+        if ch in (ord("q"), 27):  # q or ESC
+            return
+        if ch in (curses.KEY_DOWN, ord("j")):
+            offset = min(max(0, len(rows) - body_h), offset + 1)
+        elif ch in (curses.KEY_UP, ord("k")):
+            offset = max(0, offset - 1)
+        elif ch == curses.KEY_NPAGE:
+            offset = min(max(0, len(rows) - body_h), offset + body_h)
+        elif ch == curses.KEY_PPAGE:
+            offset = max(0, offset - body_h)
+        elif ch == ord("g"):
+            offset = 0
+        elif ch == ord("G"):
+            offset = max(0, len(rows) - body_h)
+
+
+def _open_session(state: dict, session: dict) -> None:
+    conn = db.connect()
+    s = conn.execute("SELECT * FROM sessions WHERE id = ?", (session["id"],)).fetchone()
+    if not s:
+        state["flash"] = f"missing session {session['id']}"
+        return
+    action = resolve_open(s)
+    if not action.cmd:
+        state["flash"] = f"can't open: {action.note}"
+        return
+    rc = action.execute()
+    state["flash"] = (
+        f"opened ({action.kind}): {action.target}" if rc == 0
+        else f"open failed ({action.kind}): {action.note}"
+    )
+
+
+def run(limit: int = DEFAULT_LIMIT, interval: float = DEFAULT_SCAN_INTERVAL) -> None:
+    scanner = Scanner(interval=interval)
+    scanner.start()
+    state = {
+        "include_empty": False,
+        "selected": 0,
+        "filter": "",
+        "filter_mode": False,
+        "filter_buf": "",
+        "flash": "",
+        "flash_until": 0.0,
+        # session_id -> expires_at (epoch). Pruned lazily.
+        "highlight": {},
+        # OS notifications on by default; toggle with 'n'.
+        "notify": True,
+    }
+    try:
+        curses.wrapper(_main_loop, scanner, limit, state)
+    finally:
+        scanner.stop()
+
+
+def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
+    curses.curs_set(0)
+    stdscr.nodelay(True)
+    stdscr.timeout(int(1000 / REFRESH_HZ))
+    # Initialize colors so we can paint the "new" marker blue. Falls back to
+    # bold-only if the terminal can't do color.
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_BLUE, -1)
+        state["color_blue"] = curses.color_pair(1) | curses.A_BOLD
+    except curses.error:
+        state["color_blue"] = curses.A_BOLD
+    while True:
+        # Expire flash messages after 3s.
+        if state["flash"] and time.time() > state["flash_until"]:
+            state["flash"] = ""
+
+        # Drain scanner-detected changes into the highlight map and notify.
+        changes = scanner.consume_changes()
+        if changes:
+            now = time.time()
+            for sid in changes:
+                state["highlight"][sid] = now + HIGHLIGHT_TTL
+            # Visual + audible cue inside the TUI.
+            try:
+                curses.flash()
+                curses.beep()
+            except curses.error:
+                pass
+            # Optional OS-native banner; look up titles for a useful message.
+            if state.get("notify"):
+                try:
+                    conn = db.connect()
+                    placeholders = ",".join("?" * len(changes))
+                    rows_meta = conn.execute(
+                        f"SELECT id, title, source FROM sessions WHERE id IN ({placeholders})",
+                        list(changes.keys()),
+                    ).fetchall()
+                    titles = []
+                    for r in rows_meta:
+                        kind = changes.get(r["id"], "bumped")
+                        prefix = "NEW" if kind == "new" else "↑"
+                        titles.append(f"{prefix} {(r['title'] or r['source'])[:60]}")
+                    body = "\n".join(titles[:3])
+                    if len(titles) > 3:
+                        body += f"\n…and {len(titles) - 3} more"
+                    new_n = sum(1 for k in changes.values() if k == "new")
+                    bumped_n = len(changes) - new_n
+                    parts = []
+                    if new_n:
+                        parts.append(f"{new_n} new")
+                    if bumped_n:
+                        parts.append(f"{bumped_n} updated")
+                    _os_notify(f"csm: {', '.join(parts)}", body)
+                except Exception:
+                    pass
+
+        # Lazily prune expired highlights so the badge count stays honest.
+        if state["highlight"]:
+            now = time.time()
+            expired = [sid for sid, exp in state["highlight"].items() if exp <= now]
+            for sid in expired:
+                del state["highlight"][sid]
+
+        rows = _fetch_recent(limit, state["include_empty"], state["filter"])
+        # Clamp selection to current row count.
+        if rows:
+            state["selected"] = max(0, min(state["selected"], len(rows) - 1))
+        else:
+            state["selected"] = 0
+
+        _draw_list(stdscr, scanner, rows, state)
+
+        try:
+            ch = stdscr.getch()
+        except KeyboardInterrupt:
+            return
+        if ch == -1:
+            continue
+
+        # Filter input mode: capture chars, Enter applies, Esc cancels.
+        if state["filter_mode"]:
+            if ch in (10, 13, curses.KEY_ENTER):
+                state["filter"] = state["filter_buf"]
+                state["filter_mode"] = False
+            elif ch == 27:  # ESC
+                state["filter_mode"] = False
+                state["filter_buf"] = ""
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                state["filter_buf"] = state["filter_buf"][:-1]
+            elif 32 <= ch < 127:
+                state["filter_buf"] += chr(ch)
+            continue
+
+        # Normal-mode keys.
+        if ch in (curses.KEY_DOWN, ord("j")):
+            if rows:
+                state["selected"] = min(len(rows) - 1, state["selected"] + 1)
+                # Selecting clears the highlight on that row.
+                state["highlight"].pop(rows[state["selected"]]["id"], None)
+        elif ch in (curses.KEY_UP, ord("k")):
+            state["selected"] = max(0, state["selected"] - 1)
+            if rows:
+                state["highlight"].pop(rows[state["selected"]]["id"], None)
+        elif ch in (10, 13, curses.KEY_ENTER, ord("o")):
+            if rows:
+                state["highlight"].pop(rows[state["selected"]]["id"], None)
+                _open_session(state, rows[state["selected"]])
+                state["flash_until"] = time.time() + 3
+        elif ch == ord("s"):
+            if rows:
+                state["highlight"].pop(rows[state["selected"]]["id"], None)
+                _show_pane(stdscr, rows[state["selected"]])
+        elif ch == ord("/"):
+            state["filter_mode"] = True
+            state["filter_buf"] = state["filter"]
+        elif ch == ord("r"):
+            scanner.trigger()
+        elif ch == ord("a"):
+            state["include_empty"] = not state["include_empty"]
+        elif ch == ord("n"):
+            state["notify"] = not state["notify"]
+            state["flash"] = f"OS notifications {'on' if state['notify'] else 'off'}"
+            state["flash_until"] = time.time() + 2
+        elif ch == ord("q"):
+            return
