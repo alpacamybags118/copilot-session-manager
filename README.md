@@ -25,6 +25,29 @@ More sources (`gh_agent`, JetBrains, Cursor, …) plug in by subclassing
 pip install -e .
 ```
 
+For running the test suite, install the optional `test` extra:
+
+```bash
+pip install -e ".[test]"
+```
+
+## Tests
+
+The suite is split into unit tests (under `tests/`) and integration tests
+(under `tests/integration/`, which exercise full CLI flows against a
+pre-seeded inbox and drive the TUI through a fake curses screen).
+
+```bash
+pytest -q                          # full suite (~120 tests, ~1s)
+pytest tests -q --ignore=tests/integration   # unit tests only
+pytest tests/integration -v        # integration tests only
+pytest -k search                   # filter by keyword
+```
+
+Integration tests stub all subprocess calls and use temp SQLite DBs, so
+they never touch your real `~/Library/Application Support/csm/` inbox or
+launch any external tools.
+
 ## Usage
 
 ```bash
