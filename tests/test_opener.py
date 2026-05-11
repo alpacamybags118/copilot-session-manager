@@ -44,6 +44,58 @@ def test_resolve_copilot_cli_macos_respects_csm_terminal_app(conn, monkeypatch):
     assert action.cmd[-1].endswith(".command")
 
 
+def test_resolve_copilot_cli_macos_uses_bundle_id_for_known_terminal(conn, monkeypatch):
+    """When the LaunchServices handler is a real bundle id, dispatch with `open -b`."""
+    monkeypatch.setattr(opener.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(opener.shutil, "which", lambda name: "/usr/local/bin/copilot" if name == "copilot" else None)
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
+    monkeypatch.setattr(opener, "_macos_default_terminal_bundle", lambda: "com.mitchellh.ghostty")
+
+    row = _session_row(conn, native_id="abc", workspace="/tmp/repo")
+
+    action = opener.resolve(row)
+
+    assert action.cmd[:3] == ["open", "-b", "com.mitchellh.ghostty"]
+
+
+def test_macos_default_terminal_bundle_uses_term_program_fallback(monkeypatch, tmp_path):
+    """If the LaunchServices plist doesn't bind a non-Terminal app, fall back to $TERM_PROGRAM."""
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
+    # Point the plist lookup at an empty file so we skip straight to $TERM_PROGRAM.
+    fake_plist = tmp_path / "ls.plist"
+    import plistlib
+    fake_plist.write_bytes(plistlib.dumps({"LSHandlers": []}))
+    real_expanduser = opener.os.path.expanduser
+    monkeypatch.setattr(
+        opener.os.path,
+        "expanduser",
+        lambda p: str(fake_plist) if "LaunchServices" in p else real_expanduser(p),
+    )
+    monkeypatch.setenv("TERM_PROGRAM", "ghostty")
+
+    assert opener._macos_default_terminal_bundle() == "com.mitchellh.ghostty"
+
+
+def test_macos_default_terminal_bundle_returns_none_for_apple_terminal(monkeypatch, tmp_path):
+    """We treat com.apple.terminal as 'no preference' so `open` uses its own default."""
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    fake_plist = tmp_path / "ls.plist"
+    import plistlib
+    fake_plist.write_bytes(plistlib.dumps({"LSHandlers": [
+        {"LSHandlerContentType": "public.unix-executable",
+         "LSHandlerRoleAll": "com.apple.terminal"},
+    ]}))
+    real_expanduser = opener.os.path.expanduser
+    monkeypatch.setattr(
+        opener.os.path,
+        "expanduser",
+        lambda p: str(fake_plist) if "LaunchServices" in p else real_expanduser(p),
+    )
+
+    assert opener._macos_default_terminal_bundle() is None
+
+
 def test_resolve_copilot_cli_no_binary(conn, monkeypatch):
     monkeypatch.setattr(opener.shutil, "which", lambda _name: None)
 

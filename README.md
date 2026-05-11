@@ -72,7 +72,7 @@ csm send <id> "fix the failing test" --allow-all-tools
 Example: `csm send abc123 "continue from the last patch" --print`
 
 `csm open` is source-aware:
-- `copilot_cli` → spawns a new terminal running `copilot --resume=<id>` in the original cwd. On macOS this writes a `.command` script and runs `open` on it, so it respects whatever app you've set as the default `.command` handler (Ghostty, iTerm2, Terminal, etc.). Override with `CSM_TERMINAL_APP="Ghostty"` (or any other app name) to force a specific terminal.
+- `copilot_cli` → spawns a new terminal running `copilot --resume=<id>` in the original cwd. On macOS we detect your preferred terminal app by reading the LaunchServices handler for `public.unix-executable` (what most terminal apps register on install), with `$TERM_PROGRAM` as a secondary signal. Override either with `CSM_TERMINAL_APP="Ghostty"` (app name) or `CSM_TERMINAL_APP="com.mitchellh.ghostty"` (bundle id).
 - `vscode_chat` → opens the workspace folder (or `vscode-remote://` URI) in VS Code
 - `gh_agent`    → opens the PR (or the agent-task page) in your browser
 

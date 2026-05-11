@@ -106,15 +106,74 @@ def _open_remote_uri(uri: str) -> OpenAction:
     )
 
 
+_TERM_PROGRAM_BUNDLES = {
+    # Maps $TERM_PROGRAM values to known macOS bundle ids.
+    "ghostty": "com.mitchellh.ghostty",
+    "iterm.app": "com.googlecode.iterm2",
+    "alacritty": "org.alacritty",
+    "wezterm": "com.github.wez.wezterm",
+    "kitty": "net.kovidgoyal.kitty",
+    "warp": "dev.warp.Warp-Stable",
+    "tabby": "org.tabby",
+    "hyper": "co.zeit.hyper",
+    # Apple Terminal already handles .command natively; we don't need to dispatch.
+}
+
+
+def _macos_default_terminal_bundle() -> Optional[str]:
+    """Best-effort: find the bundle id the user wants for terminal work.
+
+    Order of precedence:
+    1. ``CSM_TERMINAL_APP`` env var (app name OR bundle id).
+    2. LaunchServices handler for ``public.unix-executable`` (what most
+       terminal apps register as during install / "Set as default").
+    3. ``$TERM_PROGRAM`` of the current shell, mapped through a small
+       known-app table.
+
+    Returns ``None`` if we should let ``open`` use its built-in default
+    (which for ``.command`` files is Terminal.app).
+    """
+    forced = os.environ.get("CSM_TERMINAL_APP", "").strip()
+    if forced:
+        return forced  # Used with `open -a` which accepts either name or bundle id.
+
+    # LaunchServices handler for public.unix-executable.
+    try:
+        import plistlib
+        plist_path = os.path.expanduser(
+            "~/Library/Preferences/com.apple.LaunchServices/"
+            "com.apple.launchservices.secure.plist"
+        )
+        if os.path.exists(plist_path):
+            with open(plist_path, "rb") as f:
+                data = plistlib.load(f)
+            for entry in data.get("LSHandlers", []):
+                if entry.get("LSHandlerContentType") == "public.unix-executable":
+                    bundle = entry.get("LSHandlerRoleShell") or entry.get("LSHandlerRoleAll")
+                    if bundle and bundle != "com.apple.terminal":
+                        return bundle
+    except Exception:
+        # Plist read can fail for any number of reasons; fall through.
+        pass
+
+    term_program = (os.environ.get("TERM_PROGRAM") or "").lower()
+    if term_program in _TERM_PROGRAM_BUNDLES:
+        return _TERM_PROGRAM_BUNDLES[term_program]
+
+    return None
+
+
 def _macos_copilot_cli_action(sid: str, inner: str, expanded_cwd: Optional[str]) -> "OpenAction":
     """Build an OpenAction that resumes a Copilot CLI session in the user's
-    default macOS terminal app.
+    preferred macOS terminal app.
 
-    Strategy: write a one-shot `.command` script to a temp path and use
-    `open` to launch it. macOS routes `.command` files to the user's
-    default handler (Ghostty, iTerm2, Terminal, etc.). Users can force
-    a specific app via the `CSM_TERMINAL_APP` env var, which maps to
-    `open -a "<App>"`.
+    macOS is annoying here: ``.command`` files have UTI
+    ``com.apple.terminal.shell-script``, and that UTI only re-routes when
+    the user explicitly does "Open With → Change All…" on a .command
+    file. Setting "default terminal" in (say) Ghostty's preferences only
+    rebinds ``public.unix-executable``, which ``open <foo>.command``
+    ignores. So we look up the actual handler ourselves and dispatch
+    via ``open -b <bundle-id>``.
     """
     import tempfile
 
@@ -128,7 +187,8 @@ def _macos_copilot_cli_action(sid: str, inner: str, expanded_cwd: Optional[str])
             f.write(inner + "\n")
         os.chmod(script_path, 0o755)
     except OSError:
-        os.close(fd) if fd >= 0 else None  # type: ignore[func-returns-value]
+        if fd >= 0:
+            os.close(fd)
         # Fall back to AppleScript+Terminal if we can't write to TMPDIR.
         as_str = inner.replace("\\", "\\\\").replace('"', '\\"')
         script = (
@@ -144,15 +204,22 @@ def _macos_copilot_cli_action(sid: str, inner: str, expanded_cwd: Optional[str])
             note=f"Resume Copilot CLI session in a new Terminal window (cwd={expanded_cwd or '~'}).",
         )
 
-    app = os.environ.get("CSM_TERMINAL_APP", "").strip()
-    if app:
-        cmd = ["open", "-a", app, script_path]
+    target = _macos_default_terminal_bundle()
+    if target and "." in target:
+        # Looks like a bundle id (com.foo.bar) — use `open -b`.
+        cmd = ["open", "-b", target, script_path]
         note = (
-            f"Resume Copilot CLI session in {app} (cwd={expanded_cwd or '~'}). "
-            "Override with CSM_TERMINAL_APP."
+            f"Resume Copilot CLI session via bundle {target} "
+            f"(cwd={expanded_cwd or '~'}). Override with CSM_TERMINAL_APP."
+        )
+    elif target:
+        # App name from CSM_TERMINAL_APP env var.
+        cmd = ["open", "-a", target, script_path]
+        note = (
+            f"Resume Copilot CLI session in {target} "
+            f"(cwd={expanded_cwd or '~'}). Override with CSM_TERMINAL_APP."
         )
     else:
-        # No -a: macOS dispatches to the default handler for .command files.
         cmd = ["open", script_path]
         note = (
             f"Resume Copilot CLI session in your default terminal app "
