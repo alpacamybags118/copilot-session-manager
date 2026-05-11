@@ -41,6 +41,62 @@ def _parse_iso(ts: Optional[str]) -> Optional[int]:
         return None
 
 
+def _parse_events_jsonl(path: Path) -> dict:
+    """Parse a copilot CLI ``events.jsonl`` stream into normalized fields.
+
+    Returns a dict with keys ``messages`` (list of {role,text,timestamp}),
+    ``message_count`` (count of user messages), ``title``, ``workspace``,
+    ``created_at``, ``last_activity``. Used both by the legacy top-level
+    ``*.jsonl`` reader and as a fallback when the global session-store
+    DB has a session row but no ``turns`` (e.g. /research and other
+    slash-command flows that bypass the turns table).
+    """
+    created_at: Optional[int] = None
+    last_activity: Optional[int] = None
+    workspace: Optional[str] = None
+    title: Optional[str] = None
+    message_count = 0
+    messages: list[dict] = []
+
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            etype = evt.get("type")
+            ts = _parse_iso(evt.get("timestamp"))
+            if ts:
+                last_activity = ts
+            if etype == "session.start":
+                created_at = ts
+                data = evt.get("data") or {}
+                ctx = data.get("context") or {}
+                workspace = ctx.get("cwd") or data.get("cwd") or workspace
+            elif etype == "user.message":
+                text = (evt.get("data") or {}).get("content")
+                if text and not title:
+                    title = text.strip().splitlines()[0][:120]
+                messages.append({"role": "user", "text": text, "timestamp": ts})
+                message_count += 1
+            elif etype in ("assistant.message", "model.response"):
+                data = evt.get("data") or {}
+                text = data.get("content") or data.get("text")
+                messages.append({"role": "assistant", "text": text, "timestamp": ts})
+
+    return {
+        "messages": messages,
+        "message_count": message_count,
+        "title": title,
+        "workspace": workspace,
+        "created_at": created_at,
+        "last_activity": last_activity,
+    }
+
+
 class CopilotCliSource(Source):
     name = "copilot_cli"
 
@@ -107,6 +163,24 @@ class CopilotCliSource(Source):
             if t["assistant_response"]:
                 messages.append({"role": "assistant", "text": t["assistant_response"], "timestamp": ts})
 
+        sess_dir = self.root / sid
+
+        # The `turns` table only captures plain prompts. Slash-command flows
+        # like /research write to the per-session events.jsonl but never
+        # populate `turns`, so we'd otherwise show message_count=0 and
+        # hide the session by default. Fall back to events.jsonl in that
+        # case so /research, /clear-resumed, etc. still surface.
+        if not messages:
+            events_path = sess_dir / "events.jsonl"
+            if events_path.is_file():
+                try:
+                    parsed = _parse_events_jsonl(events_path)
+                    messages = parsed["messages"]
+                    if parsed["last_activity"]:
+                        last_turn_ts = parsed["last_activity"]
+                except OSError:
+                    pass
+
         title = s["summary"] or None
         if not title:
             for m in messages:
@@ -119,7 +193,6 @@ class CopilotCliSource(Source):
 
         # Use the per-session directory as source_path when present so
         # mtime-based change detection still works against a real file.
-        sess_dir = self.root / sid
         source_path: Path
         source_mtime: int
         if sess_dir.is_dir():
@@ -165,52 +238,17 @@ class CopilotCliSource(Source):
     @staticmethod
     def _parse_legacy(path: Path) -> DiscoveredSession:
         stat = path.stat()
-        session_id = path.stem
-        created_at: Optional[int] = None
-        last_activity: Optional[int] = None
-        workspace: Optional[str] = None
-        title: Optional[str] = None
-        message_count = 0
-        messages: list[dict] = []
-
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    evt = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                etype = evt.get("type")
-                ts = _parse_iso(evt.get("timestamp"))
-                if ts:
-                    last_activity = ts
-                if etype == "session.start":
-                    created_at = ts
-                    data = evt.get("data") or {}
-                    workspace = data.get("cwd") or workspace
-                elif etype == "user.message":
-                    text = (evt.get("data") or {}).get("content")
-                    if text and not title:
-                        title = text.strip().splitlines()[0][:120]
-                    messages.append({"role": "user", "text": text, "timestamp": ts})
-                    message_count += 1
-                elif etype in ("assistant.message", "model.response"):
-                    data = evt.get("data") or {}
-                    text = data.get("content") or data.get("text")
-                    messages.append({"role": "assistant", "text": text, "timestamp": ts})
-
+        parsed = _parse_events_jsonl(path)
         return DiscoveredSession(
             source="copilot_cli",
-            native_id=session_id,
+            native_id=path.stem,
             source_path=path,
             source_mtime=int(stat.st_mtime),
-            workspace=workspace,
-            title=title,
+            workspace=parsed["workspace"],
+            title=parsed["title"],
             status="idle",
-            created_at=created_at,
-            last_activity=last_activity,
-            message_count=message_count,
-            messages=messages,
+            created_at=parsed["created_at"],
+            last_activity=parsed["last_activity"],
+            message_count=parsed["message_count"],
+            messages=parsed["messages"],
         )

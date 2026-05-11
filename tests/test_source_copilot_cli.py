@@ -267,3 +267,84 @@ def test_discover_db_corrupted_does_not_crash(tmp_path: Path) -> None:
     sessions = list(CopilotCliSource(root=tmp_path / "session-state").discover())
 
     assert sessions == []
+
+
+def test_discover_db_session_with_no_turns_falls_back_to_events_jsonl(tmp_path: Path) -> None:
+    """/research and other slash-command sessions never populate the
+    `turns` table. They must still surface with messages parsed from the
+    per-session events.jsonl."""
+    root = tmp_path / "session-state"
+    root.mkdir()
+    sess_dir = root / "research-sid"
+    sess_dir.mkdir()
+    _write_jsonl(
+        sess_dir / "events.jsonl",
+        [
+            {
+                "type": "session.start",
+                "timestamp": "2024-02-02T00:00:00Z",
+                "data": {"context": {"cwd": "/tmp/repo"}},
+            },
+            {
+                "type": "user.message",
+                "timestamp": "2024-02-02T00:00:05Z",
+                "data": {"content": "Researching: deep dive on X"},
+            },
+            {
+                "type": "assistant.message",
+                "timestamp": "2024-02-02T00:00:10Z",
+                "data": {"content": "Investigating now."},
+            },
+        ],
+    )
+    store_db = tmp_path / "session-store.db"
+    _create_store_db(
+        store_db,
+        sessions=[(
+            "research-sid", "/tmp/repo", None, None,
+            "Researching: deep dive on X",
+            "2024-02-02T00:00:00Z", "2024-02-02T00:00:10Z",
+        )],
+        turns=[],  # the key bit: no turns
+    )
+
+    sessions = list(CopilotCliSource(root=root).discover())
+
+    assert len(sessions) == 1
+    s = sessions[0]
+    assert s.message_count == 1  # one user message from events.jsonl
+    assert len(s.messages) == 2
+    assert s.messages[0]["role"] == "user"
+    assert s.messages[0]["text"] == "Researching: deep dive on X"
+    assert s.messages[1]["role"] == "assistant"
+
+
+def test_discover_db_session_with_turns_does_not_fall_back(tmp_path: Path) -> None:
+    """If the turns table has data we should use it (don't double-count from events.jsonl)."""
+    root = tmp_path / "session-state"
+    root.mkdir()
+    sess_dir = root / "normal-sid"
+    sess_dir.mkdir()
+    _write_jsonl(
+        sess_dir / "events.jsonl",
+        [
+            {"type": "user.message", "timestamp": "2024-02-02T00:00:05Z",
+             "data": {"content": "from events"}},
+        ],
+    )
+    store_db = tmp_path / "session-store.db"
+    _create_store_db(
+        store_db,
+        sessions=[(
+            "normal-sid", "/tmp/repo", None, None,
+            "Title", "2024-02-02T00:00:00Z", "2024-02-02T00:00:10Z",
+        )],
+        turns=[("normal-sid", 0, "from turns", "answer", "2024-02-02T00:00:10Z")],
+    )
+
+    sessions = list(CopilotCliSource(root=root).discover())
+
+    assert len(sessions) == 1
+    texts = [m["text"] for m in sessions[0].messages]
+    assert "from turns" in texts
+    assert "from events" not in texts
