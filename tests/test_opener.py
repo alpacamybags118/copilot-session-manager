@@ -12,18 +12,36 @@ def _session_row(conn, **kwargs):
     return conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
 
 
-def test_resolve_copilot_cli_macos_uses_osascript(conn, monkeypatch):
+def test_resolve_copilot_cli_macos_uses_default_terminal(conn, monkeypatch, tmp_path):
     monkeypatch.setattr(opener.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(opener.shutil, "which", lambda name: "/usr/local/bin/copilot" if name == "copilot" else None)
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
 
     row = _session_row(conn, native_id="abc", workspace="/tmp/repo")
 
     action = opener.resolve(row)
 
     assert action.kind == "copilot_cli_resume"
-    assert action.cmd[0] == "osascript"
-    assert "cd /tmp/repo" in action.cmd[2]
-    assert "--resume=abc" in action.cmd[2]
+    # Default path: `open <script.command>` lets macOS pick the default handler.
+    assert action.cmd[0] == "open"
+    assert action.cmd[-1].endswith(".command")
+    script_body = open(action.cmd[-1]).read()
+    assert "cd /tmp/repo" in script_body
+    assert "--resume=abc" in script_body
+
+
+def test_resolve_copilot_cli_macos_respects_csm_terminal_app(conn, monkeypatch):
+    monkeypatch.setattr(opener.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(opener.shutil, "which", lambda name: "/usr/local/bin/copilot" if name == "copilot" else None)
+    monkeypatch.setenv("CSM_TERMINAL_APP", "Ghostty")
+
+    row = _session_row(conn, native_id="abc", workspace="/tmp/repo")
+
+    action = opener.resolve(row)
+
+    assert action.kind == "copilot_cli_resume"
+    assert action.cmd[:3] == ["open", "-a", "Ghostty"]
+    assert action.cmd[-1].endswith(".command")
 
 
 def test_resolve_copilot_cli_no_binary(conn, monkeypatch):
@@ -46,8 +64,9 @@ def test_resolve_copilot_cli_no_workspace_falls_back_to_home(conn, monkeypatch):
     action = opener.resolve(row)
 
     assert action.kind == "copilot_cli_resume"
-    assert "--resume=abc" in action.cmd[2]
-    assert "cd " not in action.cmd[2]
+    script_body = open(action.cmd[-1]).read()
+    assert "--resume=abc" in script_body
+    assert "cd " not in script_body
 
 
 def test_resolve_copilot_cli_linux_picks_first_terminal(conn, monkeypatch):

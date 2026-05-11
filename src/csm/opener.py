@@ -106,6 +106,66 @@ def _open_remote_uri(uri: str) -> OpenAction:
     )
 
 
+def _macos_copilot_cli_action(sid: str, inner: str, expanded_cwd: Optional[str]) -> "OpenAction":
+    """Build an OpenAction that resumes a Copilot CLI session in the user's
+    default macOS terminal app.
+
+    Strategy: write a one-shot `.command` script to a temp path and use
+    `open` to launch it. macOS routes `.command` files to the user's
+    default handler (Ghostty, iTerm2, Terminal, etc.). Users can force
+    a specific app via the `CSM_TERMINAL_APP` env var, which maps to
+    `open -a "<App>"`.
+    """
+    import tempfile
+
+    fd, script_path = tempfile.mkstemp(prefix="csm-resume-", suffix=".command")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("#!/bin/bash\n")
+            f.write("set -e\n")
+            # Self-delete the script after the shell reads it so /tmp doesn't accumulate.
+            f.write(f"trap 'rm -f {shlex.quote(script_path)}' EXIT\n")
+            f.write(inner + "\n")
+        os.chmod(script_path, 0o755)
+    except OSError:
+        os.close(fd) if fd >= 0 else None  # type: ignore[func-returns-value]
+        # Fall back to AppleScript+Terminal if we can't write to TMPDIR.
+        as_str = inner.replace("\\", "\\\\").replace('"', '\\"')
+        script = (
+            'tell application "Terminal"\n'
+            "  activate\n"
+            f'  do script "{as_str}"\n'
+            "end tell"
+        )
+        return OpenAction(
+            kind="copilot_cli_resume",
+            target=sid,
+            cmd=["osascript", "-e", script],
+            note=f"Resume Copilot CLI session in a new Terminal window (cwd={expanded_cwd or '~'}).",
+        )
+
+    app = os.environ.get("CSM_TERMINAL_APP", "").strip()
+    if app:
+        cmd = ["open", "-a", app, script_path]
+        note = (
+            f"Resume Copilot CLI session in {app} (cwd={expanded_cwd or '~'}). "
+            "Override with CSM_TERMINAL_APP."
+        )
+    else:
+        # No -a: macOS dispatches to the default handler for .command files.
+        cmd = ["open", script_path]
+        note = (
+            f"Resume Copilot CLI session in your default terminal app "
+            f"(cwd={expanded_cwd or '~'}). Set CSM_TERMINAL_APP to override."
+        )
+    return OpenAction(
+        kind="copilot_cli_resume",
+        target=sid,
+        cmd=cmd,
+        note=note,
+    )
+
+
 def _open_copilot_cli_resume(sid: str, cwd: Optional[str]) -> OpenAction:
     """Resume a Copilot CLI session in a new terminal window.
 
@@ -129,20 +189,7 @@ def _open_copilot_cli_resume(sid: str, cwd: Optional[str]) -> OpenAction:
 
     sysname = platform.system()
     if sysname == "Darwin":
-        # AppleScript string literal: escape backslashes and double quotes.
-        as_str = inner.replace("\\", "\\\\").replace('"', '\\"')
-        script = (
-            'tell application "Terminal"\n'
-            "  activate\n"
-            f'  do script "{as_str}"\n'
-            "end tell"
-        )
-        return OpenAction(
-            kind="copilot_cli_resume",
-            target=sid,
-            cmd=["osascript", "-e", script],
-            note=f"Resume Copilot CLI session in a new Terminal window (cwd={expanded_cwd or '~'}).",
-        )
+        return _macos_copilot_cli_action(sid, inner, expanded_cwd)
 
     if sysname == "Linux":
         wrapped = f"{inner}; exec ${{SHELL:-bash}}"

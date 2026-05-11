@@ -233,12 +233,17 @@ def test_open_print_mode_for_copilot_cli_prints_resume_command(seeded_db: Path, 
     monkeypatch.setattr(opener_module.shutil, "which", lambda name: "/bin/copilot" if name == "copilot" else None)
     monkeypatch.setattr(opener_module.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(opener_module.subprocess, "Popen", popen)
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
 
     assert cli.main(["open", "cli-rebase", "--print"]) == 0
 
     out = capsys.readouterr().out
-    assert "osascript" in out
-    assert "--resume=cli-rebase" in out
+    # The dispatch cmd is `open <script>.command`; the resume flag lives in the script.
+    assert "$ open" in out
+    # Pull the script path out of the printed line and verify its contents.
+    script_path = out.strip().split()[-1]
+    assert script_path.endswith(".command")
+    assert "--resume=cli-rebase" in open(script_path).read()
     assert popen.calls == []
 
 
@@ -248,10 +253,11 @@ def test_open_executes_for_copilot_cli(seeded_db: Path, monkeypatch) -> None:
     monkeypatch.setattr(opener_module.shutil, "which", lambda name: "/bin/copilot" if name == "copilot" else None)
     monkeypatch.setattr(opener_module.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(opener_module.subprocess, "Popen", popen)
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
 
     assert cli.main(["open", "cli-rebase"]) == 0
     assert len(popen.calls) == 1
-    assert popen.calls[0][0][0] == "osascript"
+    assert popen.calls[0][0][0] == "open"
 
 
 

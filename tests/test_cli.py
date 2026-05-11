@@ -126,7 +126,8 @@ def test_cmd_open_print_mode_does_not_execute(conn, capsys, monkeypatch):
     assert cli.main(["open", "s1", "--print"]) == 0
 
     captured = capsys.readouterr()
-    assert "$ osascript" in captured.out
+    assert "$ open" in captured.out
+    assert ".command" in captured.out
     assert calls == []
 
 
