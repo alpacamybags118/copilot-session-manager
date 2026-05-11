@@ -208,3 +208,45 @@ def test_cmd_send_passes_allow_all_tools_when_flag_set(conn, tmp_path, monkeypat
 
     assert cli.main(["send", "s1", "hi", "--allow-all-tools"]) == 0
     assert calls[0][0] == ["/bin/copilot", "-p", "hi", "--resume=abc", "--allow-all-tools"]
+
+
+def test_cmd_new_print_mode_does_not_execute(tmp_db, capsys, monkeypatch, tmp_path):
+    """`csm new <path> --print` resolves the command without running it."""
+    monkeypatch.setattr("csm.opener.platform.system", lambda: "Darwin")
+    monkeypatch.setattr(
+        "csm.opener.shutil.which",
+        lambda name: "/usr/local/bin/copilot" if name == "copilot" else None,
+    )
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
+    calls = []
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd, **kw: calls.append((cmd, kw)))
+
+    assert cli.main(["new", str(tmp_path), "--print"]) == 0
+
+    captured = capsys.readouterr()
+    assert "$ open" in captured.out
+    assert ".command" in captured.out
+    assert calls == []
+
+
+def test_cmd_new_defaults_to_pwd(tmp_db, capsys, monkeypatch, tmp_path):
+    monkeypatch.setattr("csm.opener.platform.system", lambda: "Darwin")
+    monkeypatch.setattr(
+        "csm.opener.shutil.which",
+        lambda name: "/usr/local/bin/copilot" if name == "copilot" else None,
+    )
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
+    # Run from a known cwd so the default flows through getcwd.
+    monkeypatch.chdir(tmp_path)
+
+    assert cli.main(["new", "--print"]) == 0
+
+    out = capsys.readouterr().out
+    # Pull the generated script path from the printed line and check cwd.
+    script_path = out.strip().split()[-1]
+    assert str(tmp_path) in open(script_path).read()
+
+
+def test_cmd_new_rejects_nonexistent_cwd(tmp_db, capsys, monkeypatch):
+    assert cli.main(["new", "/this/does/not/exist", "--print"]) == 1
+    assert "does not exist" in capsys.readouterr().err

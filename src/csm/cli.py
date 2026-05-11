@@ -10,7 +10,7 @@ import sys
 from datetime import datetime, timezone
 
 from . import db
-from .opener import resolve as resolve_open
+from .opener import new_copilot_cli_session, resolve as resolve_open
 from .sources import ALL_SOURCES
 from .watcher import scan_once, watch
 
@@ -210,6 +210,22 @@ def _get_session(session_id: str):
 
 
 
+def cmd_new(args) -> int:
+    cwd = args.cwd or os.getcwd()
+    if not os.path.isdir(os.path.expanduser(cwd)):
+        print(f"cwd does not exist: {cwd}", file=sys.stderr)
+        return 1
+    action = new_copilot_cli_session(cwd)
+    print(f"[{action.kind}] {action.note}")
+    if action.cmd:
+        printable = " ".join(_quote(c) for c in action.cmd)
+        print(f"$ {printable}")
+    if args.print or not action.cmd:
+        return 0 if action.cmd else 1
+    return action.execute()
+
+
+
 def cmd_open(args) -> int:
     s = _get_session(args.id)
     if not s:
@@ -349,6 +365,13 @@ def main(argv=None) -> int:
     sp.add_argument("--browser", action="store_true",
                     help="force browser fallback (e.g. open the PR even for vscode_chat)")
     sp.set_defaults(func=cmd_open)
+
+    sp = sub.add_parser("new", help="start a new Copilot CLI session in a fresh terminal (defaults to $PWD)")
+    sp.add_argument("cwd", nargs="?", default=None,
+                    help="directory to start the session in (defaults to $PWD)")
+    sp.add_argument("--print", action="store_true",
+                    help="print the resolved command instead of executing it")
+    sp.set_defaults(func=cmd_new)
 
     sp = sub.add_parser("send", help="send a follow-up message to a Copilot CLI session")
     sp.add_argument("id")

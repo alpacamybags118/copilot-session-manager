@@ -163,9 +163,15 @@ def _macos_default_terminal_bundle() -> Optional[str]:
     return None
 
 
-def _macos_copilot_cli_action(sid: str, inner: str, expanded_cwd: Optional[str]) -> "OpenAction":
-    """Build an OpenAction that resumes a Copilot CLI session in the user's
-    preferred macOS terminal app.
+def _macos_terminal_action(
+    kind: str,
+    target: str,
+    inner: str,
+    expanded_cwd: Optional[str],
+    note_label: str,
+) -> "OpenAction":
+    """Build an OpenAction that runs ``inner`` in the user's preferred
+    macOS terminal app.
 
     macOS is annoying here: ``.command`` files have UTI
     ``com.apple.terminal.shell-script``, and that UTI only re-routes when
@@ -198,48 +204,40 @@ def _macos_copilot_cli_action(sid: str, inner: str, expanded_cwd: Optional[str])
             "end tell"
         )
         return OpenAction(
-            kind="copilot_cli_resume",
-            target=sid,
+            kind=kind,
+            target=target,
             cmd=["osascript", "-e", script],
-            note=f"Resume Copilot CLI session in a new Terminal window (cwd={expanded_cwd or '~'}).",
+            note=f"{note_label} in a new Terminal window (cwd={expanded_cwd or '~'}).",
         )
 
-    target = _macos_default_terminal_bundle()
-    if target and "." in target:
-        # Looks like a bundle id (com.foo.bar) — use `open -b`.
-        cmd = ["open", "-b", target, script_path]
+    bundle = _macos_default_terminal_bundle()
+    if bundle and "." in bundle:
+        cmd = ["open", "-b", bundle, script_path]
         note = (
-            f"Resume Copilot CLI session via bundle {target} "
+            f"{note_label} via bundle {bundle} "
             f"(cwd={expanded_cwd or '~'}). Override with CSM_TERMINAL_APP."
         )
-    elif target:
-        # App name from CSM_TERMINAL_APP env var.
-        cmd = ["open", "-a", target, script_path]
+    elif bundle:
+        cmd = ["open", "-a", bundle, script_path]
         note = (
-            f"Resume Copilot CLI session in {target} "
+            f"{note_label} in {bundle} "
             f"(cwd={expanded_cwd or '~'}). Override with CSM_TERMINAL_APP."
         )
     else:
         cmd = ["open", script_path]
         note = (
-            f"Resume Copilot CLI session in your default terminal app "
+            f"{note_label} in your default terminal app "
             f"(cwd={expanded_cwd or '~'}). Set CSM_TERMINAL_APP to override."
         )
-    return OpenAction(
-        kind="copilot_cli_resume",
-        target=sid,
-        cmd=cmd,
-        note=note,
-    )
+    return OpenAction(kind=kind, target=target, cmd=cmd, note=note)
+
+
+# Backwards-compat alias for older tests / call sites.
+_macos_copilot_cli_action = _macos_terminal_action
 
 
 def _open_copilot_cli_resume(sid: str, cwd: Optional[str]) -> OpenAction:
-    """Resume a Copilot CLI session in a new terminal window.
-
-    Uses `copilot --resume=<id>` which the CLI supports natively. Because that
-    needs a real TTY, we have to spawn a terminal emulator rather than just
-    Popen'ing the binary detached.
-    """
+    """Resume a Copilot CLI session in a new terminal window."""
     cli = shutil.which("copilot")
     if not cli:
         return OpenAction(
@@ -254,9 +252,59 @@ def _open_copilot_cli_resume(sid: str, cwd: Optional[str]) -> OpenAction:
     parts.append(f"{shlex.quote(cli)} --resume={shlex.quote(sid)}")
     inner = " && ".join(parts)
 
+    return _spawn_in_terminal(
+        kind="copilot_cli_resume",
+        target=sid,
+        inner=inner,
+        expanded_cwd=expanded_cwd,
+        note_label="Resume Copilot CLI session",
+    )
+
+
+def new_copilot_cli_session(cwd: Optional[str] = None) -> OpenAction:
+    """Start a brand-new Copilot CLI session in a new terminal window.
+
+    ``cwd`` defaults to the current working directory of the caller. If
+    the `copilot` CLI isn't on PATH, returns a noop action with a help
+    message instead of failing.
+    """
+    cli = shutil.which("copilot")
+    if not cli:
+        return OpenAction(
+            kind="noop", target="(new)", cmd=[],
+            note="copilot CLI not found on PATH; install it or run `copilot` manually.",
+        )
+
+    target_cwd = cwd if cwd else os.getcwd()
+    expanded_cwd = os.path.expanduser(target_cwd)
+    inner = f"cd {shlex.quote(expanded_cwd)} && {shlex.quote(cli)}"
+
+    return _spawn_in_terminal(
+        kind="copilot_cli_new",
+        target=expanded_cwd,
+        inner=inner,
+        expanded_cwd=expanded_cwd,
+        note_label="Start new Copilot CLI session",
+    )
+
+
+def _spawn_in_terminal(
+    *,
+    kind: str,
+    target: str,
+    inner: str,
+    expanded_cwd: Optional[str],
+    note_label: str,
+) -> "OpenAction":
+    """Build an OpenAction that runs ``inner`` (a shell snippet) in a new
+    terminal window. Shared by 'resume existing' and 'start new' flows so
+    they pick up the same macOS / Linux / Windows dispatch logic.
+
+    ``note_label`` is a human-readable verb phrase like 'Resume Copilot CLI session'.
+    """
     sysname = platform.system()
     if sysname == "Darwin":
-        return _macos_copilot_cli_action(sid, inner, expanded_cwd)
+        return _macos_terminal_action(kind, target, inner, expanded_cwd, note_label)
 
     if sysname == "Linux":
         wrapped = f"{inner}; exec ${{SHELL:-bash}}"
@@ -270,25 +318,28 @@ def _open_copilot_cli_resume(sid: str, cwd: Optional[str]) -> OpenAction:
             else:
                 cmd = [term, "-e", f"bash -lc {shlex.quote(wrapped)}"]
             return OpenAction(
-                kind="copilot_cli_resume", target=sid, cmd=cmd,
-                note=f"Resume Copilot CLI session in a new {term} window.",
+                kind=kind, target=target, cmd=cmd,
+                note=f"{note_label} in a new {term} window.",
             )
         return OpenAction(
-            kind="noop", target=sid, cmd=[],
-            note=f"No terminal emulator found. Run manually: copilot --resume={sid}",
+            kind="noop", target=target, cmd=[],
+            note=f"No terminal emulator found. Run manually: {inner}",
         )
 
     if sysname == "Windows":
         return OpenAction(
-            kind="copilot_cli_resume", target=sid,
+            kind=kind, target=target,
             cmd=["cmd", "/c", "start", "", "cmd", "/k", inner],
-            note="Resume Copilot CLI session in a new cmd window.",
+            note=f"{note_label} in a new cmd window.",
         )
 
     return OpenAction(
-        kind="noop", target=sid, cmd=[],
-        note=f"Unsupported platform {sysname}; run manually: copilot --resume={sid}",
+        kind="noop", target=target, cmd=[],
+        note=f"Unsupported platform {sysname}; run manually: {inner}",
     )
+
+
+
 
 
 def _open_browser(url: str) -> OpenAction:

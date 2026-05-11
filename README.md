@@ -54,7 +54,7 @@ launch any external tools.
 csm scan                  # one-shot scan
 csm watch --interval 5    # poll every 5s (no UI)
 csm tui                   # interactive TUI: top 10, auto-rescan every 5s
-                          # keys: enter open · s show · f search · m send · / filter · q quit
+                          # keys: enter open · s show · f search · m send · N new · / filter · q quit
 csm sources               # per-source rollup
 csm list                  # most-recent sessions across all sources (hides empty)
 csm list -a               # include empty placeholder sessions
@@ -67,6 +67,9 @@ csm open <id> --print     # show the resolved command, don't execute
 csm open <id> --new-window
 csm open <id> --browser   # force browser fallback (e.g. PR page for cloud agent)
 csm send <id> "fix the failing test" --allow-all-tools
+csm new                   # start a fresh Copilot CLI session in $PWD
+csm new ~/code/myrepo     # ...or in a specific directory
+csm new --print           # show the resolved command, don't execute
 ```
 
 Example: `csm send abc123 "continue from the last patch" --print`

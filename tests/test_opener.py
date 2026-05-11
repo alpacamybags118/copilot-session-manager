@@ -279,3 +279,45 @@ def test_open_action_execute_noop_returns_1():
     action = opener.OpenAction(kind="noop", target="", cmd=[])
 
     assert action.execute() == 1
+
+
+# ───────────────────── new_copilot_cli_session ───────────────────────────────
+
+
+def test_new_copilot_cli_session_no_binary(monkeypatch):
+    monkeypatch.setattr(opener.shutil, "which", lambda _name: None)
+
+    action = opener.new_copilot_cli_session("/tmp/repo")
+
+    assert action.kind == "noop"
+    assert "not found" in action.note.lower()
+
+
+def test_new_copilot_cli_session_macos_defaults_to_getcwd(monkeypatch, tmp_path):
+    monkeypatch.setattr(opener.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(opener.shutil, "which", lambda name: "/opt/copilot" if name == "copilot" else None)
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
+    monkeypatch.setattr(opener.os, "getcwd", lambda: str(tmp_path))
+
+    action = opener.new_copilot_cli_session()  # no explicit cwd
+
+    assert action.kind == "copilot_cli_new"
+    assert action.cmd[0] == "open"
+    assert action.cmd[-1].endswith(".command")
+    body = open(action.cmd[-1]).read()
+    assert f"cd {str(tmp_path)!r}".replace("'", "'") in body or str(tmp_path) in body
+    assert "--resume=" not in body  # NEW session, no resume flag
+    assert "/opt/copilot" in body
+
+
+def test_new_copilot_cli_session_macos_uses_provided_cwd(monkeypatch, tmp_path):
+    monkeypatch.setattr(opener.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(opener.shutil, "which", lambda name: "/opt/copilot" if name == "copilot" else None)
+    monkeypatch.delenv("CSM_TERMINAL_APP", raising=False)
+
+    action = opener.new_copilot_cli_session(str(tmp_path))
+
+    assert action.kind == "copilot_cli_new"
+    body = open(action.cmd[-1]).read()
+    assert str(tmp_path) in body
+    assert "--resume=" not in body

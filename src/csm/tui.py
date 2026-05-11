@@ -8,6 +8,7 @@ Keys (list view):
     s            show transcript inline (scrollable pane)
     f            full-text search across all transcripts (FTS5)
     m            send a follow-up message (copilot_cli sessions only)
+    N            start a new Copilot CLI session in a new terminal
     r            force rescan
     a            toggle empty-session visibility
     n            toggle macOS notifications (in-TUI beep/flash always on)
@@ -40,7 +41,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from . import db
-from .opener import resolve as resolve_open
+from .opener import new_copilot_cli_session, resolve as resolve_open
 from .search import search as fts_search
 from .sources import ALL_SOURCES
 from .sources.gh_agent import fetch_transcript
@@ -273,7 +274,7 @@ def _draw_list(stdscr, scanner: Scanner, rows: list[dict], state: dict) -> None:
 
     header = "Copilot Session Manager" + badge
     right = (f"{scan_label}  |  {counts}  |  view: {mode}  |  notify: {notif}  |  "
-             f"[↑↓] [enter] open [s] show [f] search [m] send [/] filter [?] help [q]uit")
+             f"[↑↓] [enter] open [s] show [f] search [m] send [N] new [/] filter [?] help [q]uit")
     _addnstr(stdscr, 0, 0, header, w - 1, curses.A_BOLD)
     _addnstr(stdscr, 0, max(0, w - len(right) - 1), right, w - 1)
 
@@ -477,7 +478,7 @@ _HELP_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
     ("List view", [
         ("↑ ↓ / j k", "move selection"),
         ("Enter / o", "open selected session"),
-        ("s / f / m", "show transcript, search, or send follow-up"),
+        ("s / f / m / N", "show, search, send follow-up, or new session"),
         ("/ or /help", "filter by title/workspace or open help"),
         ("a / n / r", "toggle empty rows, notifications, or rescan"),
         ("? / h / q", "help or quit"),
@@ -492,15 +493,16 @@ _HELP_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
         ("PgUp / PgDn / g / G", "page or jump through results"),
         ("Enter / o / s / q", "open, show transcript, or close"),
     ]),
-    ("Send prompt (m)", [
-        ("type message", "sent via `copilot -p --resume=<id>`"),
-        ("Enter / Esc", "send or cancel"),
+    ("Send prompt (m) / New session (N)", [
+        ("type message / cwd", "send via `copilot -p --resume=<id>` or start fresh"),
+        ("Enter / Esc", "confirm or cancel"),
     ]),
     ("Equivalent CLI commands", [
         ("csm scan / watch", "one-shot or polling scan"),
         ("csm list / show", "list sessions or show one transcript"),
         ("csm search / send", "FTS5 search or follow-up prompt"),
-        ("csm open / sources", "resume a session or view source rollups"),
+        ("csm open / new", "resume a session or start a new one"),
+        ("csm sources", "per-source rollup"),
     ]),
 ]
 
@@ -561,6 +563,41 @@ def _help_pane(stdscr) -> None:
             offset = 0
         elif ch == ord("G"):
             offset = max(0, len(rows) - body_h)
+
+
+def _new_session(stdscr, state: dict, selected: Optional[dict]) -> None:
+    """Prompt for a cwd and launch a new copilot CLI session there."""
+    import os as _os
+    cli = shutil.which("copilot")
+    if not cli:
+        state["flash"] = "new: `copilot` CLI not found on PATH"
+        state["flash_until"] = time.time() + 3
+        return
+    # Default to current process cwd, but offer the selected session's
+    # workspace as the prefill if the user has one highlighted.
+    default_cwd = (selected or {}).get("workspace") or _os.getcwd()
+    cwd = _prompt_inline(stdscr, "new cwd> ", initial=default_cwd)
+    if cwd is None:
+        state["flash"] = "new cancelled"
+        state["flash_until"] = time.time() + 2
+        return
+    cwd = cwd.strip() or default_cwd
+    expanded = _os.path.expanduser(cwd)
+    if not _os.path.isdir(expanded):
+        state["flash"] = f"new: cwd does not exist: {cwd}"
+        state["flash_until"] = time.time() + 3
+        return
+    action = new_copilot_cli_session(cwd)
+    if not action.cmd:
+        state["flash"] = f"new: {action.note}"
+        state["flash_until"] = time.time() + 3
+        return
+    rc = action.execute()
+    if rc == 0:
+        state["flash"] = f"new session launching in {expanded}"
+    else:
+        state["flash"] = f"new failed ({action.kind}): {action.note}"
+    state["flash_until"] = time.time() + 3
 
 
 def _open_session(state: dict, session: dict) -> None:
@@ -945,6 +982,9 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
             if rows:
                 state["highlight"].pop(rows[state["selected"]]["id"], None)
                 _send_message(stdscr, state, rows[state["selected"]])
+        elif ch == ord("N"):
+            selected = rows[state["selected"]] if rows else None
+            _new_session(stdscr, state, selected)
         elif ch == ord("/"):
             state["filter_mode"] = True
             state["filter_buf"] = state["filter"]
