@@ -392,7 +392,8 @@ def main(argv=None) -> int:
     sp.set_defaults(func=cmd_search)
 
     sp = sub.add_parser("tui", help="interactive TUI (auto-rescan every 5s)")
-    sp.add_argument("--limit", type=int, default=10)
+    from . import tui as _tui
+    sp.add_argument("--limit", type=int, default=_tui.DEFAULT_LIMIT)
     sp.add_argument("--interval", type=float, default=5.0)
     sp.set_defaults(func=cmd_tui)
 
