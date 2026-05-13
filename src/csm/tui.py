@@ -40,7 +40,7 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
-from . import db
+from . import _md, db
 from .opener import new_copilot_cli_session, resolve as resolve_open
 from .search import search as fts_search
 from .sources import ALL_SOURCES
@@ -48,8 +48,15 @@ from .sources.gh_agent import fetch_transcript
 from .watcher import scan_once
 
 
+# Style → curses-attr lookup is built lazily in _main_loop (after start_color),
+# stashed on `state["attr_map"]`, and threaded through to the panes. A row whose
+# message is rendered as styled segments uses this mapping; tests/direct callers
+# that don't supply one fall back to plain attributes (no color, no emphasis).
+_DEFAULT_ATTR_MAP: dict[str, int] = {}
+
+
 REFRESH_HZ = 10
-DEFAULT_LIMIT = 10
+DEFAULT_LIMIT = 200
 DEFAULT_SCAN_INTERVAL = 5.0
 HIGHLIGHT_TTL = 60.0  # seconds a "new" marker persists before fading
 
@@ -311,14 +318,19 @@ def _draw_list(stdscr, scanner: Scanner, rows: list[dict], state: dict) -> None:
         sel = state["selected"]
         highlight = state["highlight"]
         blue = state.get("color_blue", curses.A_BOLD)
-        for i, r in enumerate(rows):
+        body_h = max(1, h - 1 - 4)
+        scroll = max(0, min(state.get("scroll", 0), max(0, len(rows) - body_h)))
+        state["scroll"] = scroll
+        visible = rows[scroll: scroll + body_h]
+        for i, r in enumerate(visible):
             y = 4 + i
             if y >= h - 1:
                 break
+            row_idx = scroll + i
             title = (r["title"] or "").replace("\n", " ").strip()
             ws = (r["workspace"] or "").replace("\n", " ")
             is_new = highlight.get(r["id"], 0.0) > now
-            row_attr = curses.A_REVERSE if i == sel else 0
+            row_attr = curses.A_REVERSE if row_idx == sel else 0
             # Marker drawn separately so it can be blue without tinting the rest.
             mark = "●" if is_new else " "
             _addnstr(stdscr, y, 0, mark, col_mark_w, (blue | row_attr) if is_new else row_attr)
@@ -332,43 +344,27 @@ def _draw_list(stdscr, scanner: Scanner, rows: list[dict], state: dict) -> None:
             attr = row_attr | (curses.A_BOLD if is_new else 0)
             _addnstr(stdscr, y, col_mark_w, rest, w - 1 - col_mark_w, attr)
 
+        # Footer: position indicator + scroll hint when the list overflows.
+        footer = f"  {sel + 1}/{len(rows)}"
+        if len(rows) > body_h:
+            footer += f"  (rows {scroll + 1}-{min(scroll + body_h, len(rows))}, PgUp/PgDn g/G to scroll)"
+        _addnstr(stdscr, h - 1, 0, footer, w - 1, curses.A_DIM)
+
     stdscr.refresh()
-
-
-def _wrap(text: str, width: int) -> list[str]:
-    """Word-wrap each input line to `width`, preserving blank lines."""
-    if width <= 0:
-        return [text]
-    out: list[str] = []
-    for raw in (text or "").splitlines() or [""]:
-        if not raw:
-            out.append("")
-            continue
-        # Greedy wrap: walk characters, break on the last space within width.
-        i = 0
-        while i < len(raw):
-            chunk = raw[i: i + width]
-            if i + width >= len(raw):
-                out.append(chunk)
-                break
-            # Break at last whitespace if reasonable; otherwise hard-break.
-            br = chunk.rfind(" ")
-            if br <= width // 2:
-                br = width
-            out.append(raw[i: i + br].rstrip())
-            i += br
-            # Skip a single space we broke on, to avoid leading blanks.
-            if i < len(raw) and raw[i] == " ":
-                i += 1
-    return out or [""]
 
 
 def _build_transcript_rows(
     messages: list[dict], ts_w: int, actor_w: int, msg_w: int,
-) -> list[tuple[str, str, str]]:
-    """Build display rows: (timestamp, actor, message-line). One message
-    expands into N rows when wrapped; only the first row carries ts/actor."""
-    out: list[tuple[str, str, str]] = []
+) -> list[tuple[str, str, list[tuple[str, str]]]]:
+    """Build display rows: (timestamp, actor, segments). One message expands
+    into N rows when wrapped; only the first row carries ts/actor.
+
+    Each row's third element is a list of `(text, style)` segments produced by
+    `_md.render` + `_md.wrap_segments`. Styles map to curses attributes via
+    `attr_map` at draw time. Code-block lines are hard-wrapped so indentation
+    is preserved.
+    """
+    out: list[tuple[str, str, list[tuple[str, str]]]] = []
     # Newest first.
     ordered = sorted(
         messages,
@@ -378,20 +374,37 @@ def _build_transcript_rows(
     for m in ordered:
         ts = _fmt_ts(m.get("timestamp"))
         actor = (m.get("role") or "").strip() or "?"
-        wrapped = _wrap((m.get("text") or "").strip(), msg_w) or [""]
-        out.append((ts[:ts_w], actor[:actor_w], wrapped[0]))
-        for cont in wrapped[1:]:
-            out.append(("", "", cont))
+        logical_lines = _md.render((m.get("text") or "").strip())
+        # Flatten into wrapped display rows.
+        first = True
+        for line in logical_lines:
+            if not line:
+                # Blank logical line → blank display row.
+                if first:
+                    out.append((ts[:ts_w], actor[:actor_w], []))
+                    first = False
+                else:
+                    out.append(("", "", []))
+                continue
+            is_code = any(s == "code" for _, s in line)
+            wrapped = _md.wrap_segments(line, msg_w, hard=is_code) or [[]]
+            for seg_line in wrapped:
+                if first:
+                    out.append((ts[:ts_w], actor[:actor_w], seg_line))
+                    first = False
+                else:
+                    out.append(("", "", seg_line))
         # Visual gap between messages.
-        out.append(("", "", ""))
-    if out and out[-1] == ("", "", ""):
+        out.append(("", "", []))
+    if out and out[-1][2] == [] and out[-1][0] == "":
         out.pop()
     return out
 
 
 def _draw_pane(
-    stdscr, title: str, rows: list[tuple[str, str, str]],
+    stdscr, title: str, rows: list[tuple[str, str, list[tuple[str, str]]]],
     offset: int, ts_w: int, actor_w: int,
+    attr_map: Optional[dict[str, int]] = None,
 ) -> None:
     stdscr.erase()
     h, w = stdscr.getmaxyx()
@@ -402,13 +415,23 @@ def _draw_pane(
     header = (f"{'TIMESTAMP':<{ts_w}}  {'ACTOR':<{actor_w}}  MESSAGE")
     _addnstr(stdscr, 1, 0, header, w - 1, curses.A_UNDERLINE)
 
+    amap = attr_map if attr_map is not None else _DEFAULT_ATTR_MAP
     body_h = h - 3
     visible = rows[offset: offset + body_h]
-    for i, (ts, actor, msg) in enumerate(visible):
+    for i, (ts, actor, segs) in enumerate(visible):
         # New-message rows (with a timestamp) get a subtle visual separation.
-        attr = curses.A_BOLD if ts else 0
-        line = f"{ts:<{ts_w}}  {actor:<{actor_w}}  {msg}"
-        _addnstr(stdscr, 2 + i, 0, line, w - 1, attr)
+        row_attr = curses.A_BOLD if ts else 0
+        prefix = f"{ts:<{ts_w}}  {actor:<{actor_w}}  "
+        _addnstr(stdscr, 2 + i, 0, prefix, w - 1, row_attr)
+        # Walk styled segments, advancing x and clipping to the screen width.
+        x = min(len(prefix), w - 1)
+        max_x = w - 1
+        for text, style in segs:
+            if x >= max_x:
+                break
+            seg_attr = amap.get(style, 0) | row_attr
+            _addnstr(stdscr, 2 + i, x, text, max_x - x, seg_attr)
+            x += len(text)
 
     footer = (f"line {offset + 1}-{min(offset + body_h, len(rows))} / {len(rows)} "
               f"  (sorted newest → oldest)")
@@ -419,7 +442,7 @@ def _draw_pane(
 # ──── modes ──────────────────────────────────────────────────────────────────
 
 
-def _show_pane(stdscr, session: dict) -> None:
+def _show_pane(stdscr, session: dict, attr_map: Optional[dict[str, int]] = None) -> None:
     """Modal transcript viewer; blocks until user closes."""
     h, w = stdscr.getmaxyx()
     ts_w = 16
@@ -429,14 +452,14 @@ def _show_pane(stdscr, session: dict) -> None:
     if session.get("source") == "gh_agent" and session.get("message_count", 0) == 0:
         _draw_pane(
             stdscr, f"transcript: {session['title'] or session['id']}",
-            [("", "", "fetching transcript from gh agent-task view…")],
-            0, ts_w, actor_w,
+            [("", "", [("fetching transcript from gh agent-task view…", "text")])],
+            0, ts_w, actor_w, attr_map,
         )
         _maybe_lazy_fetch_transcript(session)
 
     msgs = _fetch_messages(session["id"])
     if not msgs:
-        rows = [("", "", "(no messages — transcript unavailable)")]
+        rows = [("", "", [("(no messages — transcript unavailable)", "text")])]
     else:
         rows = _build_transcript_rows(msgs, ts_w, actor_w, msg_w)
 
@@ -454,7 +477,7 @@ def _show_pane(stdscr, session: dict) -> None:
                 rows = _build_transcript_rows(msgs, ts_w, actor_w, msg_w)
         body_h = max(1, h2 - 3)
 
-        _draw_pane(stdscr, title, rows, offset, ts_w, actor_w)
+        _draw_pane(stdscr, title, rows, offset, ts_w, actor_w, attr_map)
         ch = stdscr.getch()
         if ch == -1:
             continue
@@ -477,6 +500,8 @@ def _show_pane(stdscr, session: dict) -> None:
 _HELP_SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
     ("List view", [
         ("↑ ↓ / j k", "move selection"),
+        ("PgUp / PgDn", "scroll one page"),
+        ("g / G", "jump to first/last session"),
         ("Enter / o", "open selected session"),
         ("s / f / m / N", "show, search, send follow-up, or new session"),
         ("/ or /help", "filter by title/workspace or open help"),
@@ -658,7 +683,7 @@ def _prompt_inline(stdscr, prompt: str, initial: str = "") -> Optional[str]:
             buf += chr(ch)
 
 
-def _search_pane(stdscr, query: str) -> Optional[dict]:
+def _search_pane(stdscr, query: str, attr_map: Optional[dict[str, int]] = None) -> Optional[dict]:
     """Run an FTS search and show results in a modal pane.
 
     Returns the selected session dict to act on after the pane closes
@@ -743,7 +768,7 @@ def _search_pane(stdscr, query: str) -> Optional[dict]:
         elif ch == ord("s"):
             sess = _hit_to_session(hits[sel])
             if sess:
-                _show_pane(stdscr, sess)
+                _show_pane(stdscr, sess, attr_map)
         elif ch in (ord("?"), ord("h")):
             _help_pane(stdscr)
 
@@ -833,6 +858,7 @@ def run(limit: int = DEFAULT_LIMIT, interval: float = DEFAULT_SCAN_INTERVAL) -> 
     state = {
         "include_empty": False,
         "selected": 0,
+        "scroll": 0,
         "filter": "",
         "filter_mode": False,
         "filter_buf": "",
@@ -853,15 +879,40 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
     curses.curs_set(0)
     stdscr.nodelay(True)
     stdscr.timeout(int(1000 / REFRESH_HZ))
-    # Initialize colors so we can paint the "new" marker blue. Falls back to
-    # bold-only if the terminal can't do color.
+    # Initialize colors so we can paint the "new" marker blue and apply
+    # markdown styles in the transcript pane. Falls back to plain attrs if
+    # the terminal can't do color.
+    attr_map: dict[str, int] = {
+        "text": 0,
+        "bold": curses.A_BOLD,
+        "header": curses.A_BOLD | curses.A_UNDERLINE,
+        "code": curses.A_DIM,
+        "inline_code": curses.A_REVERSE,
+        "quote": curses.A_DIM,
+        "bullet": curses.A_BOLD,
+        "link_text": curses.A_UNDERLINE,
+        "rule": curses.A_DIM,
+    }
     try:
         curses.start_color()
         curses.use_default_colors()
         curses.init_pair(1, curses.COLOR_BLUE, -1)
         state["color_blue"] = curses.color_pair(1) | curses.A_BOLD
+        # Pairs 2..6 power markdown styles; chosen for legibility on both
+        # light and dark terminals when -1 (default bg) is honored.
+        curses.init_pair(2, curses.COLOR_CYAN, -1)     # header
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)   # code block
+        curses.init_pair(4, curses.COLOR_GREEN, -1)    # inline code
+        curses.init_pair(5, curses.COLOR_MAGENTA, -1)  # quote
+        curses.init_pair(6, curses.COLOR_BLUE, -1)     # link text
+        attr_map["header"] = curses.color_pair(2) | curses.A_BOLD
+        attr_map["code"] = curses.color_pair(3)
+        attr_map["inline_code"] = curses.color_pair(4) | curses.A_REVERSE
+        attr_map["quote"] = curses.color_pair(5) | curses.A_DIM
+        attr_map["link_text"] = curses.color_pair(6) | curses.A_UNDERLINE
     except curses.error:
         state["color_blue"] = curses.A_BOLD
+    state["attr_map"] = attr_map
     while True:
         # Expire flash messages after 3s.
         if state["flash"] and time.time() > state["flash_until"]:
@@ -921,6 +972,20 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
         else:
             state["selected"] = 0
 
+        # Keep the selection inside the visible viewport.
+        h, _w = stdscr.getmaxyx()
+        body_h = max(1, h - 1 - 4)
+        scroll = state.get("scroll", 0)
+        if rows:
+            if state["selected"] < scroll:
+                scroll = state["selected"]
+            elif state["selected"] >= scroll + body_h:
+                scroll = state["selected"] - body_h + 1
+            scroll = max(0, min(scroll, max(0, len(rows) - body_h)))
+        else:
+            scroll = 0
+        state["scroll"] = scroll
+
         _draw_list(stdscr, scanner, rows, state)
 
         try:
@@ -962,6 +1027,22 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
             state["selected"] = max(0, state["selected"] - 1)
             if rows:
                 state["highlight"].pop(rows[state["selected"]]["id"], None)
+        elif ch == curses.KEY_NPAGE:
+            if rows:
+                state["selected"] = min(len(rows) - 1, state["selected"] + body_h)
+                state["highlight"].pop(rows[state["selected"]]["id"], None)
+        elif ch == curses.KEY_PPAGE:
+            if rows:
+                state["selected"] = max(0, state["selected"] - body_h)
+                state["highlight"].pop(rows[state["selected"]]["id"], None)
+        elif ch == ord("g"):
+            if rows:
+                state["selected"] = 0
+                state["highlight"].pop(rows[0]["id"], None)
+        elif ch == ord("G"):
+            if rows:
+                state["selected"] = len(rows) - 1
+                state["highlight"].pop(rows[state["selected"]]["id"], None)
         elif ch in (10, 13, curses.KEY_ENTER, ord("o")):
             if rows:
                 state["highlight"].pop(rows[state["selected"]]["id"], None)
@@ -970,11 +1051,11 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
         elif ch == ord("s"):
             if rows:
                 state["highlight"].pop(rows[state["selected"]]["id"], None)
-                _show_pane(stdscr, rows[state["selected"]])
+                _show_pane(stdscr, rows[state["selected"]], state.get("attr_map"))
         elif ch == ord("f"):
             query = _prompt_inline(stdscr, "search> ")
             if query and query.strip():
-                picked = _search_pane(stdscr, query.strip())
+                picked = _search_pane(stdscr, query.strip(), state.get("attr_map"))
                 if picked:
                     _open_session(state, picked)
                     state["flash_until"] = time.time() + 3

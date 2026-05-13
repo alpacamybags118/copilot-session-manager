@@ -38,10 +38,11 @@ The suite is split into unit tests (under `tests/`) and integration tests
 pre-seeded inbox and drive the TUI through a fake curses screen).
 
 ```bash
-pytest -q                          # full suite (~120 tests, ~1s)
+pytest -q                          # full suite (~150 tests, ~2s)
 pytest tests -q --ignore=tests/integration   # unit tests only
 pytest tests/integration -v        # integration tests only
 pytest -k search                   # filter by keyword
+pytest -k md                       # markdown renderer tests
 ```
 
 Integration tests stub all subprocess calls and use temp SQLite DBs, so
@@ -80,6 +81,31 @@ Example: `csm send abc123 "continue from the last patch" --print`
 - `gh_agent`    → opens the PR (or the agent-task page) in your browser
 
 The DB lives at `~/.local/share/csm/inbox.db` (override with `CSM_DB`).
+
+## TUI transcript rendering
+
+The transcript pane (press `s` on any session in the TUI) renders the
+message text as markdown using a tiny stdlib-only renderer
+(`csm/_md.py`). No new dependencies — just curses attributes and color
+pairs.
+
+Supported markdown:
+
+- Fenced code blocks (` ``` `) — rendered with a `── lang ──` rule, code
+  styled in yellow/dim, hard-wrapped so indentation survives.
+- ATX headers `# … ######` — H1/H2 uppercased and styled bold + cyan.
+- Inline code `` `x` `` — green + reverse video.
+- Bold `**x**` and `__x__`.
+- Unordered lists (`-`, `*`, `+`) → `•`; ordered lists keep their numbers.
+- Blockquotes (`>`) → `│ ` prefix in magenta dim.
+- Horizontal rules (`---`, `***`, `___`).
+- Links `[txt](url)` → underlined text + visible URL.
+- Italic, nested emphasis, tables, and syntax highlighting inside code
+  blocks are intentionally not handled (curses has no real italic).
+
+The renderer scrubs `\x00`–`\x1F` and other control bytes from every
+emitted segment, so transcripts containing junk bytes can't crash
+`curses.addnstr` with `ValueError: embedded null character`.
 
 ## Architecture
 
