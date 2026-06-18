@@ -924,9 +924,10 @@ def _main_loop(stdscr, scanner: Scanner, limit: int, state: dict) -> None:
             now = time.time()
             for sid in changes:
                 state["highlight"][sid] = now + HIGHLIGHT_TTL
-            # Visual + audible cue inside the TUI.
+            # Audible cue inside the TUI. (No curses.flash(); it inverts the
+            # whole screen and reads as a jarring white flash on most
+            # terminals. The blue ● highlight + badge already signal changes.)
             try:
-                curses.flash()
                 curses.beep()
             except curses.error:
                 pass
